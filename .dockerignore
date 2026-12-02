@@ -29,3 +29,10 @@ predictions/new_papers.json
 predictions/embeddings.npz
 predictions/new_embeddings.npz
 predictions/journal_rankings.json
+# Built by the Docker image's own serving stage; a local copy is stale weight.
+predictions/serving.db
+predictions/serving_arrays.npz
+predictions/proba_by_journal.npy
+predictions/nb_*.npy
+predictions/*.tmp
+predictions/*.tmp.npz

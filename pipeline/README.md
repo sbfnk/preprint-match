@@ -80,6 +80,7 @@ All scripts live in the project root.
 | `precompute.py` | Fetch all current preprints, embed them, and compute the full probability matrix for the webapp. |
 | `refresh.py` | Weekly refresh pipeline: fetch new preprints, embed, and score against the saved model. |
 | `webapp.py` | Flask web application serving journal predictions. |
+| `serving_data.py` | Builds the on-disk data the web app serves from: the probability matrix stored journal by journal, and a SQLite database of paper records, labels and the search index. |
 
 ### CLI tools
 
@@ -478,7 +479,7 @@ UI says so.
 python3 webapp.py --predictions-dir predictions
 ```
 
-The Flask app loads the precomputed probability matrix and serves journal predictions through a web interface (templates in `templates/`, static assets in `static/`).
+The Flask app serves journal predictions through a web interface (templates in `templates/`, static assets in `static/`). It reads paper records, training labels and the search index from `serving.db` and memory-maps the probability matrix from `proba_by_journal.npy`, both built from the prediction files by `serving_data.py`, so the process holds only small per-paper arrays in memory (about 200MB under load, against 1.6GB when everything was loaded onto the heap). The app builds these files on first start when they are missing or older than their inputs; the Docker image builds them in a separate stage, so the deployed app starts in about a second.
 
 ---
 
