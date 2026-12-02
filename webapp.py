@@ -204,8 +204,7 @@ def true_journal_of(doi):
 def search_entries(dois):
     """Search-index entries for DOIs, as {doi: entry}.
 
-    Where a DOI appears twice, the later entry wins, as it did when the
-    lookup was a dict built over the index.
+    Where a DOI appears twice, the later entry wins.
     """
     out = {}
     for i in range(0, len(dois), 900):
