@@ -26,9 +26,10 @@ primary_region = 'lhr'
 
 [[vm]]
   # The app reads paper records and the probability matrix from disk
-  # (serving_data.py), so its heap stays near 210MB under crawler load
-  # (measured 2026-12-02 in the real image); the matrix pages it reads are
-  # file cache the kernel drops under memory pressure.
+  # (serving_data.py), so its heap peaked at 183MB under crawler load and
+  # 263MB under concurrent common-word keyword feeds (measured 2026-12-02 in
+  # the real image at 512MB); the matrix pages it reads are file cache the
+  # kernel drops under memory pressure.
   memory = '512mb'
   cpu_kind = 'shared'
   cpus = 1

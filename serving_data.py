@@ -2,7 +2,7 @@
 """Build the on-disk data the web app serves from.
 
 Held on the Python heap, the paper records, training labels, search index and
-probability matrix come to about 1.7GB. This turns them into files the app
+probability matrix come to about 1.6GB. This turns them into files the app
 reads on demand, so its heap holds only small per-paper arrays:
 
   * ``proba_by_journal.npy`` and ``proba_by_paper.npy`` — the probability
