@@ -479,7 +479,7 @@ UI says so.
 python3 webapp.py --predictions-dir predictions
 ```
 
-The Flask app serves journal predictions through a web interface (templates in `templates/`, static assets in `static/`). It reads paper records, training labels and the search index from `serving.db` and memory-maps the probability matrix from `proba_by_journal.npy`, both built from the prediction files by `serving_data.py`, so the process holds only small per-paper arrays in memory (about 200MB under load, against 1.6GB when everything was loaded onto the heap). The app builds these files on first start when they are missing or older than their inputs; the Docker image builds them in a separate stage, so the deployed app starts in about a second.
+The Flask app serves journal predictions through a web interface (templates in `templates/`, static assets in `static/`). It reads paper records, training labels and the search index from `serving.db` and memory-maps the probability matrix, stored both journal by journal (`proba_by_journal.npy`, for journal pages and feeds) and paper by paper (`proba_by_paper.npy`, for paper pages), both built from the prediction files by `serving_data.py`, so the process holds only small per-paper arrays in memory (about 200MB under load, against 1.6GB when everything was loaded onto the heap). The app builds these files on first start when they are missing or older than their inputs; the Docker image builds them in a separate stage, so the deployed app starts in about a second.
 
 ---
 

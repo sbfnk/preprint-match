@@ -96,11 +96,13 @@ def load_data(predictions_dir):
     # Duplicate columns were already merged when it was built.
     if bool(arrays["has_proba"]):
         DATA["proba"] = np.load(d / serving_data.PROBA_FILE, mmap_mode="r")
+        DATA["proba_by_paper"] = np.load(
+            d / serving_data.PROBA_BY_PAPER_FILE, mmap_mode="r")
         DATA["proba_mean"] = arrays["proba_mean"]
         DATA["pct_levels"] = arrays["pct_levels"]
         DATA["pct_thresholds"] = arrays["pct_thresholds"]
     else:
-        DATA["proba"] = DATA["proba_mean"] = None
+        DATA["proba"] = DATA["proba_by_paper"] = DATA["proba_mean"] = None
         DATA["pct_levels"] = DATA["pct_thresholds"] = None
 
     # Neighbour evidence: for each paper's top journals, the training papers
@@ -703,8 +705,8 @@ def paper_view(doi):
     prediction_set_size = 0
     true_journal_rank = None
     if (idx is not None and DATA["proba"] is not None
-            and idx < DATA["proba"].shape[1]):
-        row = DATA["proba"][:, idx]
+            and idx < DATA["proba_by_paper"].shape[0]):
+        row = DATA["proba_by_paper"][idx]
         ranked = np.argsort(row)[::-1]
         evidence = similar_papers(idx, doi)
 

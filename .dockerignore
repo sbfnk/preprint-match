@@ -33,6 +33,8 @@ predictions/journal_rankings.json
 predictions/serving.db
 predictions/serving_arrays.npz
 predictions/proba_by_journal.npy
+predictions/proba_by_paper.npy
 predictions/nb_*.npy
 predictions/*.tmp
 predictions/*.tmp.npz
+predictions/*.tmp.npy

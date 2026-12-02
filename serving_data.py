@@ -5,10 +5,13 @@ Held on the Python heap, the paper records, training labels, search index and
 probability matrix come to about 1.7GB. This turns them into files the app
 reads on demand, so its heap holds only small per-paper arrays:
 
-  * ``proba_by_journal.npy`` — the probability matrix stored journal by
-    journal, memory-mapped by the app. A journal page reads one contiguous
-    row; a paper page reads one value per journal. The kernel keeps the
-    pages it reads as cache and drops them under memory pressure.
+  * ``proba_by_journal.npy`` and ``proba_by_paper.npy`` — the probability
+    matrix stored journal by journal and paper by paper, both memory-mapped
+    by the app. Journal pages and feeds read whole journal rows from the
+    first; a paper page reads its one row from the second. With only one
+    layout, the other kind of page would touch a page of the file per value,
+    and a crawler would need the whole matrix in page cache. The kernel keeps
+    the pages it reads as cache and drops them under memory pressure.
   * ``serving.db`` — SQLite with the paper records, training-only papers,
     ground-truth labels, the search index and the neighbour DOIs.
   * ``serving_arrays.npz`` — small arrays the app keeps in memory: journal
@@ -36,6 +39,7 @@ from pathlib import Path
 import numpy as np
 
 PROBA_FILE = "proba_by_journal.npy"
+PROBA_BY_PAPER_FILE = "proba_by_paper.npy"
 DB_FILE = "serving.db"
 ARRAYS_FILE = "serving_arrays.npz"
 NB_FILES = ("nb_journal_idx.npy", "nb_train_idx.npy", "nb_sim.npy")
@@ -102,6 +106,8 @@ def is_current(predictions_dir, training_path):
     """True when every built file exists and is newer than every input."""
     d = Path(predictions_dir)
     built = [d / DB_FILE, d / ARRAYS_FILE]
+    if (d / "proba_matrix.npz").exists():
+        built += [d / PROBA_FILE, d / PROBA_BY_PAPER_FILE]
     if not all(f.exists() for f in built):
         return False
     oldest = min(f.stat().st_mtime for f in built)
@@ -170,8 +176,12 @@ def build(predictions_dir, training_path):
         for j in range(0, proba.shape[1], step):
             out[j:j + step] = proba[:, j:j + step].T
         out.flush()
-        del out, proba
+        del out
         os.replace(tmp, d / PROBA_FILE)
+        tmp = d / (PROBA_BY_PAPER_FILE + ".tmp.npy")
+        np.save(tmp, proba)
+        del proba
+        os.replace(tmp, d / PROBA_BY_PAPER_FILE)
 
     # --- Per-paper arrays kept in memory ---
     dates = np.full(len(papers), NO_DATE, dtype=np.int32)
