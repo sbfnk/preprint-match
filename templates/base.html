@@ -177,7 +177,7 @@
     <script>
     if (navigator.sendBeacon && !location.pathname.startsWith('/stats')) {
         navigator.sendBeacon('/hit', new Blob(
-            [JSON.stringify({p: location.pathname, r: document.referrer || ''})],
+            [JSON.stringify({p: location.pathname, r: document.referrer || '', w: navigator.webdriver ? 1 : 0})],
             {type: 'application/json'}
         ));
     }

@@ -469,6 +469,13 @@ def init_analytics_db():
             browser TEXT
         )
     """)
+    # internal: the view followed a link from another page of the site.
+    # automated: the browser reported itself as driven by automation.
+    # Both are NULL on rows recorded before they were added.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(hits)")}
+    for column in ("internal", "automated"):
+        if column not in columns:
+            conn.execute(f"ALTER TABLE hits ADD COLUMN {column} INTEGER")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_hits_ts ON hits(timestamp)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_hits_path ON hits(path)")
     # One row per (client, user-agent) rather than per request: enough to tell
@@ -1015,8 +1022,10 @@ def hit():
     data = request.get_json(silent=True, force=True) or {}
     path = (data.get("p") or "")[:500]
     referrer = (data.get("r") or "")[:500] or None
-    if referrer and "preprints.epiforecasts.io" in referrer:
+    internal = int(bool(referrer and "preprints.epiforecasts.io" in referrer))
+    if internal:
         referrer = None
+    automated = int(bool(data.get("w")))
 
     region = request.headers.get("Fly-Region", "unknown")
     ua_string = request.headers.get("User-Agent", "")
@@ -1033,14 +1042,24 @@ def hit():
                          (now, path[len("/out/"):]))
         else:
             conn.execute(
-                "INSERT INTO hits (timestamp, path, referrer, region, device, browser) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (now, path, referrer, region, device, browser),
+                "INSERT INTO hits (timestamp, path, referrer, region, device, "
+                "browser, internal, automated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (now, path, referrer, region, device, browser, internal, automated),
             )
         conn.commit()
     except Exception:
         pass
     return "", 204
+
+
+# A view counts as a likely person when it arrived from another site or from
+# another page of this one. Scrapers request each page cold, with no
+# referrer, so they land in the rest, together with people who typed or
+# pasted the address.
+LIKELY_PERSON = (
+    "(COALESCE(automated, 0) = 0 "
+    "AND (referrer IS NOT NULL OR COALESCE(internal, 0) = 1))"
+)
 
 
 @app.route("/stats")
@@ -1058,10 +1077,15 @@ def stats():
     ).fetchone()[0]
 
     daily = conn.execute(
-        "SELECT DATE(timestamp) as day, COUNT(*) as count "
+        f"SELECT DATE(timestamp) as day, COUNT(*) as count, "
+        f"SUM({LIKELY_PERSON}) as people "
         "FROM hits WHERE timestamp >= ? GROUP BY day ORDER BY day",
         (cutoff,),
     ).fetchall()
+    people = sum(row["people"] for row in daily)
+    classified_since = conn.execute(
+        "SELECT MIN(timestamp) FROM hits WHERE internal IS NOT NULL"
+    ).fetchone()[0]
 
     pages = conn.execute(
         "SELECT path, COUNT(*) as count "
@@ -1101,6 +1125,8 @@ def stats():
     return render_template(
         "stats.html",
         total=total,
+        people=people,
+        classified_since=(classified_since or "")[:10],
         daily=daily,
         pages=pages,
         referrers=referrers,
