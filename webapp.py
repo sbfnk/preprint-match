@@ -441,6 +441,16 @@ def arg_days(default=None):
     return max(0, min(days, MAX_DAYS))
 
 
+def arg_top_k(default):
+    """Read a `top_k` query parameter, clamped to 0..200.
+
+    A negative value used to slice the ranking from the far end, returning
+    every paper but a few: a response of hundreds of megabytes.
+    """
+    top_k = request.args.get("top_k", type=int, default=default)
+    return max(0, min(top_k, 200))
+
+
 def get_analytics_db():
     """Get thread-local SQLite connection."""
     t = threading.current_thread()
@@ -650,7 +660,7 @@ def journal_view(name):
         return redirect(target, code=301)
 
     days = arg_days()
-    top_k = min(request.args.get("top_k", type=int, default=20), 200)
+    top_k = arg_top_k(20)
 
     papers = get_journal_rankings(name, days=days, top_k=top_k)
 
@@ -879,7 +889,7 @@ def feed_view():
         return redirect("/")
 
     days = arg_days()
-    top_k = min(request.args.get("top_k", type=int, default=50), 200)
+    top_k = arg_top_k(50)
     keywords = request.args.getlist("kw") or None
     categories = request.args.getlist("cat") or None
     papers, resolved = get_feed_rankings(
@@ -910,7 +920,7 @@ def feed_rss():
         abort(400)
 
     days = arg_days()
-    top_k = min(request.args.get("top_k", type=int, default=50), 200)
+    top_k = arg_top_k(50)
     keywords = request.args.getlist("kw") or None
     categories = request.args.getlist("cat") or None
     papers, resolved = get_feed_rankings(
@@ -951,7 +961,7 @@ def api_feed():
         return jsonify({"papers": [], "journals": []})
 
     days = arg_days()
-    top_k = min(request.args.get("top_k", type=int, default=50), 200)
+    top_k = arg_top_k(50)
     papers, resolved = get_feed_rankings(
         journal_names, days=days, top_k=top_k, keywords=keywords,
         categories=categories)
@@ -1181,7 +1191,7 @@ def api_journal(name):
     if name not in DATA["journal_by_name"]:
         return jsonify({"error": "Journal not found"}), 404
     days = arg_days()
-    top_k = min(request.args.get("top_k", type=int, default=20), 200)
+    top_k = arg_top_k(20)
     return jsonify(get_journal_rankings(name, days=days, top_k=top_k))
 
 
