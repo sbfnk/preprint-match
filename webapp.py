@@ -626,10 +626,11 @@ def sitemap_papers(chunk):
     start = chunk * SITEMAP_CHUNK
     if chunk != 0 and start >= DATA["n_papers"]:
         abort(404)
-    subset = paper_records(
-        range(start, min(start + SITEMAP_CHUNK, DATA["n_papers"])))
-    urls = [f"{SITE_URL}/paper/" + quote(p["doi"], safe="/")
-            for p in subset if p.get("doi")]
+    rows = serving_db().execute(
+        "SELECT doi FROM papers WHERE idx >= ? AND idx < ? ORDER BY idx",
+        (start, start + SITEMAP_CHUNK)).fetchall()
+    urls = [f"{SITE_URL}/paper/" + quote(doi, safe="/")
+            for (doi,) in rows if doi]
     return _urlset(urls)
 
 
