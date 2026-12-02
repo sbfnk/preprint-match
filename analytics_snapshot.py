@@ -135,6 +135,25 @@ def report(db_path):
 
     # --- This week vs last week (rolling 7-day windows) ---
     person = likely_person_sql(conn)
+    # Rows from before the `internal` flag existed count in-site browsing as
+    # no referrer, so "likely people" is only comparable from this date on.
+    if "internal" in person:
+        classified_since = (q(conn,
+            "SELECT MIN(timestamp) FROM hits WHERE internal IS NOT NULL")[0][0]
+            or "")[:10]
+    else:
+        classified_since = ""
+
+    def unclassified_note(since):
+        if not classified_since:
+            p("- This database does not record whether a view came from "
+              "another page of the site, so browsing within the site counts "
+              "as no referrer and likely people are undercounted.")
+        elif classified_since > since:
+            p(f"- Views recorded before {classified_since} do not say whether "
+              "they came from another page of the site, so on those days "
+              "browsing within the site counts as no referrer and likely "
+              "people are undercounted.")
 
     def window(days_ago_start, days_ago_end, where="1"):
         start = (now - timedelta(days=days_ago_start)).strftime("%Y-%m-%d %H:%M:%S")
@@ -161,6 +180,7 @@ def report(db_path):
     people_week, people_last = window(7, 0, person), window(14, 7, person)
     p(f"- Likely people (arrived from a link or another page here): "
       f"**{people_week:,}** in the last 7 days, {people_last:,} in the 7 before")
+    unclassified_note((now - timedelta(days=14)).strftime("%Y-%m-%d"))
     # Databases from before click tracking have no clicks table.
     if q(conn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='clicks'"):
         since7 = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
