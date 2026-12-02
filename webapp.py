@@ -173,18 +173,6 @@ def paper_index(doi):
     return row[0]
 
 
-def paper_indices(dois):
-    """Matrix rows of the prediction papers among `dois`."""
-    dois = list(dois)
-    out = []
-    for i in range(0, len(dois), 900):
-        chunk = dois[i:i + 900]
-        out += [r[0] for r in serving_db().execute(
-            f"SELECT idx FROM papers WHERE doi IN "
-            f"({','.join('?' * len(chunk))})", chunk)]
-    return np.array(out, dtype=np.int64)
-
-
 def paper_records(indices):
     """Paper records for matrix rows, in the order given."""
     indices = [int(i) for i in indices]
@@ -304,6 +292,10 @@ def get_abstracts_db():
     if conn is None:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True,
                                check_same_thread=False)
+        # Keyword matches join to the matrix rows in SQL, so the matching
+        # DOIs never become Python objects.
+        conn.execute("ATTACH DATABASE ? AS srv",
+                     (f"file:{DATA['serving_db_path']}?mode=ro",))
         _abstracts_local.conn = conn
     return conn
 
@@ -348,22 +340,22 @@ def _fts_query(kw_groups):
     return " AND ".join(terms)
 
 
-def abstract_match_dois(kw_groups):
-    """Return the set of DOIs matching all keywords via FTS5.
+def abstract_match_rows(kw_groups):
+    """Matrix rows of the prediction papers matching all keywords via FTS5.
 
     Returns None when abstracts.db is unavailable, signalling callers to fall
-    back to the in-memory substring filter.
+    back to the substring filter.
     """
     conn = get_abstracts_db()
     if conn is None:
         return None
     query = _fts_query(kw_groups)
     if not query:
-        return set()
+        return np.array([], dtype=np.int64)
     rows = conn.execute(
-        "SELECT doi FROM papers_fts WHERE papers_fts MATCH ?", (query,)
-    ).fetchall()
-    return {r[0] for r in rows}
+        "SELECT p.idx FROM papers_fts f JOIN srv.papers p ON p.doi = f.doi "
+        "WHERE papers_fts MATCH ?", (query,))
+    return np.fromiter((r[0] for r in rows), dtype=np.int64)
 
 
 def get_journal_rankings(journal_name, days=None, top_k=20):
@@ -821,20 +813,18 @@ def get_feed_rankings(journal_names, days=None, top_k=50, keywords=None,
         filtered_probs = max_probs[filtered]
         ranked = np.argsort(filtered_probs)[::-1]
     else:
-        # No journals — sort by date (newest first, already the order)
-        ranked = np.arange(len(filtered))
-        # Sort by date descending
-        no_date = datetime.min.date().toordinal()
-        dates = [int(DATA["paper_dates"][filtered[i]]) for i in ranked]
-        dates = [no_date if d == serving_data.NO_DATE else d for d in dates]
-        ranked = sorted(ranked, key=lambda i: dates[i], reverse=True)
+        # No journals — newest first; undated papers sort as the earliest
+        # date, and a stable sort keeps list order among equal dates.
+        dates = DATA["paper_dates"][filtered].astype(np.int64)
+        dates[dates == serving_data.NO_DATE] = datetime.min.date().toordinal()
+        ranked = np.argsort(-dates, kind="stable")
 
     # Keyword filter: every chip is an AND constraint, every word within a chip
     # must appear, matched against title/abstract/authors.
     kw_groups = [[w.lower() for w in kw.split()] for kw in keywords] if keywords else []
-    # When abstracts.db is available, resolve matching DOIs once via FTS5
+    # When abstracts.db is available, resolve matching papers once via FTS5
     # (indexed, prefix-token). Falls back to per-paper substring scan otherwise.
-    kw_dois = abstract_match_dois(kw_groups) if kw_groups else None
+    kw_rows = abstract_match_rows(kw_groups) if kw_groups else None
     # Category filter: paper must match one of the selected categories
     cat_lower = {c.lower() for c in categories} if categories else set()
 
@@ -846,12 +836,12 @@ def get_feed_rankings(journal_names, days=None, top_k=50, keywords=None,
         codes = [DATA["category_code"][c] for c in cat_lower
                  if c in DATA["category_code"]]
         keep &= np.isin(DATA["paper_categories"][candidates], codes)
-    if kw_dois is not None:
-        keep &= np.isin(candidates, paper_indices(kw_dois))
+    if kw_rows is not None:
+        keep &= np.isin(candidates, kw_rows)
     candidates = candidates[keep]
 
     results = []
-    scan_text = bool(kw_groups) and kw_dois is None
+    scan_text = bool(kw_groups) and kw_rows is None
     for start in range(0, len(candidates), max(top_k, 1)):
         if len(results) >= top_k:
             break
