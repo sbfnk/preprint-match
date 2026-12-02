@@ -25,10 +25,11 @@ primary_region = 'lhr'
   ANALYTICS_DB = "/data/analytics.db"
 
 [[vm]]
-  # Measured heap is ~1.47GB (2026-09-01), leaving ~480MB headroom.
-  # 3GB was needed while the app sorted the probability matrix at boot,
-  # which peaked ~600MB above steady state; percentile ranking now reads
-  # precomputed quantile thresholds, so boot peak tracks steady state.
-  memory = '2gb'
+  # The app reads paper records and the probability matrix from disk
+  # (serving_data.py), so its heap peaked at 183MB under crawler load and
+  # 263MB under concurrent common-word keyword feeds (measured 2026-12-02 in
+  # the real image at 512MB); the matrix pages it reads are file cache the
+  # kernel drops under memory pressure.
+  memory = '512mb'
   cpu_kind = 'shared'
-  cpus = 2
+  cpus = 1

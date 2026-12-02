@@ -1,3 +1,22 @@
+# Build stage: turn the prediction files into the on-disk serving data
+# (serving_data.py), so the app reads records and probabilities from disk
+# instead of holding them in memory.
+FROM python:3.12-slim AS serving
+
+WORKDIR /build
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY serving_data.py .
+COPY predictions/proba_matrix.npz predictions/papers_slim.json \
+     predictions/journals.json predictions/percentile_grid.npz \
+     predictions/neighbours.npz predictions/neighbour_dois.json predictions/
+COPY labeled_dataset_slim.json labeled_dataset.json
+RUN python serving_data.py --predictions-dir predictions \
+        --training-dataset labeled_dataset.json \
+    && rm predictions/proba_matrix.npz predictions/papers_slim.json \
+          predictions/percentile_grid.npz predictions/neighbours.npz \
+          predictions/neighbour_dois.json
+
 FROM python:3.12-slim
 
 WORKDIR /app
@@ -5,27 +24,15 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY webapp.py .
+COPY webapp.py serving_data.py ./
 COPY templates/ templates/
 COPY static/ static/
 
-# Copy only the essential prediction data. papers_slim.json (abstracts
-# stripped) + abstracts.db keep the working set off the Python heap.
-COPY predictions/proba_matrix.npz predictions/
-COPY predictions/papers_slim.json predictions/papers_slim.json
+COPY --from=serving /build/predictions/ predictions/
+# Abstracts and their full-text search index stay in SQLite on disk.
 COPY predictions/abstracts.db predictions/
-COPY predictions/journals.json predictions/
-# Per-journal quantile thresholds; without these the app sorts the
-# probability matrix at boot and doubles its memory footprint.
-COPY predictions/percentile_grid.npz predictions/
 COPY predictions/meta.json predictions/
-# "Similar papers" evidence: compact index arrays + their DOI side table.
-COPY predictions/neighbours.npz predictions/
-COPY predictions/neighbour_dois.json predictions/
 COPY predictions/community_reviews.json predictions/
-
-# Training dataset for search and ground-truth display
-COPY labeled_dataset_slim.json labeled_dataset.json
 
 EXPOSE 8080
 

@@ -10,7 +10,6 @@ Usage:
   python3 webapp.py --predictions-dir predictions
 """
 
-import html
 import json
 import argparse
 import os
@@ -25,6 +24,9 @@ from urllib.parse import quote
 from xml.sax.saxutils import escape
 
 import numpy as np
+
+import serving_data
+from serving_data import format_authors
 from flask import (Flask, render_template, jsonify, request, abort, Response,
                    redirect, send_from_directory)
 
@@ -49,38 +51,21 @@ def inject_site_url():
 DATA = {}
 
 
-def format_authors(authors):
-    """Normalise an authors field to a display string.
-
-    labeled_dataset.json stores authors either as a semicolon-separated
-    string or as a list of {surname, given_names} records, while the
-    templates and the search index both expect a string.
-    """
-    if isinstance(authors, list):
-        return "; ".join(
-            f"{a.get('given_names', '')} {a.get('surname', '')}".strip()
-            for a in authors if isinstance(a, dict)
-        )
-    return authors or ""
-
-
 def load_data(predictions_dir):
-    """Load all precomputed data into memory."""
+    """Open the serving data, building it first if it is missing or stale.
+
+    The paper records, labels and search index live in serving.db and the
+    probability matrix is memory-mapped, so the heap holds only small
+    per-paper arrays (see serving_data.py).
+    """
     d = Path(predictions_dir)
+    training_path = os.environ.get("TRAINING_DATASET", "labeled_dataset.json")
+    if not serving_data.is_current(d, training_path):
+        serving_data.build(d, training_path)
 
-    with open(d / "journals.json") as f:
-        DATA["journals"] = json.load(f)
-    # Unescape HTML entities in journal names (e.g. &amp; → &)
-    for j in DATA["journals"]:
-        j["name"] = html.unescape(j["name"])
-
-    # Prefer the slim papers file (abstracts stripped, served from
-    # abstracts.db); fall back to the full papers.json for local dev.
-    papers_file = d / "papers_slim.json"
-    if not papers_file.exists():
-        papers_file = d / "papers.json"
-    with open(papers_file) as f:
-        DATA["papers"] = json.load(f)
+    DATA["journals"] = serving_data.load_journals(d)
+    DATA["serving_db_path"] = str(d / serving_data.DB_FILE)
+    _serving_local.__dict__.clear()
 
     # Abstracts live in a SQLite FTS5 index on disk, not the Python heap.
     abstracts_db = d / "abstracts.db"
@@ -100,56 +85,41 @@ def load_data(predictions_dir):
     else:
         DATA["reviews"] = {}
 
-    # Load full probability matrix for per-paper and per-journal views.
-    # Kept as float16 to halve its memory footprint (~1GB -> ~0.5GB); values
-    # are only ranked/displayed, so float16 precision is ample.
-    proba_path = d / "proba_matrix.npz"
-    if proba_path.exists():
-        DATA["proba"] = np.load(proba_path)["proba"]
+    arrays = np.load(d / serving_data.ARRAYS_FILE)
+    DATA["paper_dates"] = arrays["dates"]
+    DATA["paper_categories"] = arrays["categories"]
+    DATA["category_code"] = {
+        c: i for i, c in enumerate(arrays["category_names"].tolist())}
+    DATA["n_papers"] = len(DATA["paper_dates"])
+
+    # The matrix is stored journal by journal: row j is journal j's column.
+    # Duplicate columns were already merged when it was built.
+    if bool(arrays["has_proba"]):
+        DATA["proba"] = np.load(d / serving_data.PROBA_FILE, mmap_mode="r")
+        DATA["proba_by_paper"] = np.load(
+            d / serving_data.PROBA_BY_PAPER_FILE, mmap_mode="r")
+        DATA["proba_mean"] = arrays["proba_mean"]
+        DATA["pct_levels"] = arrays["pct_levels"]
+        DATA["pct_thresholds"] = arrays["pct_thresholds"]
     else:
-        DATA["proba"] = None
+        DATA["proba"] = DATA["proba_by_paper"] = DATA["proba_mean"] = None
+        DATA["pct_levels"] = DATA["pct_thresholds"] = None
 
     # Neighbour evidence: for each paper's top journals, the training papers
     # from those journals that sit closest to it in the embedding space.
-    # Rows are indices into neighbour_dois.json rather than DOI strings.
-    nb_path = d / "neighbours.npz"
-    dois_path = d / "neighbour_dois.json"
+    # Rows are indices into the nb_dois table rather than DOI strings.
     DATA["neighbours"] = None
-    if nb_path.exists() and dois_path.exists():
-        nb = np.load(nb_path)
-        if nb["journal_idx"].shape[0] == len(DATA["papers"]):
-            with open(dois_path) as f:
-                DATA["nb_dois"] = json.load(f)
-            DATA["neighbours"] = (nb["journal_idx"], nb["train_idx"], nb["sim"])
-            print(f"Loaded neighbour evidence for "
-                  f"{nb['journal_idx'].shape[0]} papers")
-        else:
-            print(f"Neighbour evidence out of step with papers.json "
-                  f"({nb['journal_idx'].shape[0]} vs {len(DATA['papers'])}) "
-                  f"— ignoring")
+    if bool(arrays["has_neighbours"]):
+        DATA["neighbours"] = tuple(
+            np.load(d / name, mmap_mode="r") for name in serving_data.NB_FILES)
+        print(f"Loaded neighbour evidence for "
+              f"{DATA['neighbours'][0].shape[0]} papers")
 
-    # A handful of journals reach the model twice: the medRxiv /pubs feed
-    # gives HTML-escaped names ("X &amp; Y") while Crossref gives raw ones
-    # ("X & Y"), so the two spellings train as separate classes. Once the
-    # names are unescaped above they collide, which showed up as the same
-    # journal listed twice on a paper page, an unreachable journal page for
-    # the smaller column, and duplicate URLs in the sitemap.
-    #
-    # Fold each duplicate into the first column and retire it. The addition
-    # is in place because a second copy of the probability matrix (~600MB)
-    # would not fit alongside the first in the container's memory.
-    merged, first_by_name = {}, {}
-    for i, j in enumerate(DATA["journals"]):
-        keep = first_by_name.setdefault(j["name"], i)
-        if keep != i:
-            merged[i] = keep
+    merged = serving_data.merged_columns(DATA["journals"])
+    for drop, keep in merged.items():
+        DATA["journals"][keep]["training_papers"] += (
+            DATA["journals"][drop]["training_papers"])
     if merged:
-        for drop, keep in merged.items():
-            if DATA["proba"] is not None:
-                DATA["proba"][:, keep] += DATA["proba"][:, drop]
-                DATA["proba"][:, drop] = 0
-            DATA["journals"][keep]["training_papers"] += (
-                DATA["journals"][drop]["training_papers"])
         print(f"Merged {len(merged)} duplicate journal columns "
               f"(HTML-escaped name variants)")
     DATA["merged_journals"] = merged
@@ -159,8 +129,6 @@ def load_data(predictions_dir):
     # with the journals actually reachable.
     DATA["meta"]["n_journals"] = len(DATA["active_journals"])
 
-    # Build lookup indices
-    DATA["paper_by_doi"] = {p["doi"]: i for i, p in enumerate(DATA["papers"])}
     DATA["journal_by_name"] = {
         j["name"]: i for i, j in enumerate(DATA["journals"])
         if i not in merged
@@ -170,51 +138,6 @@ def load_data(predictions_dir):
         j["name"].lower(): j["name"] for j in DATA["active_journals"]
     }
 
-    # Percentile ranking runs off precomputed per-journal quantile thresholds.
-    # Sorting the matrix here instead would rank identically but cost a second
-    # copy of it (~600MB) to serve one binary search per lookup.
-    grid_path = d / "percentile_grid.npz"
-    DATA["pct_levels"] = DATA["pct_thresholds"] = None
-    if grid_path.exists() and DATA["proba"] is not None:
-        g = np.load(grid_path)
-        if g["thresholds"].shape[0] == DATA["proba"].shape[1]:
-            DATA["pct_levels"] = g["levels"]
-            DATA["pct_thresholds"] = g["thresholds"]
-        else:
-            print(f"Percentile grid out of step with the matrix "
-                  f"({g['thresholds'].shape[0]} vs {DATA['proba'].shape[1]}) "
-                  f"— falling back to sorting")
-
-    if DATA["proba"] is not None:
-        if DATA["pct_thresholds"] is None:
-            # Older predictions dirs have no grid; keep serving correctly.
-            DATA["proba_sorted"] = np.sort(DATA["proba"], axis=0)
-        else:
-            DATA["proba_sorted"] = None
-            # Merging changed these columns after the grid was built, so
-            # requantile just those rather than trusting stale thresholds.
-            if merged:
-                qs = DATA["pct_levels"].astype(np.float64) / 100.0
-                thr = DATA["pct_thresholds"]
-                for keep in set(merged.values()):
-                    thr[keep] = np.quantile(
-                        DATA["proba"][:, keep].astype(np.float32), qs)
-        # float32 accumulator avoids precision loss on small column means
-        DATA["proba_mean"] = DATA["proba"].mean(axis=0, dtype=np.float32)
-    else:
-        DATA["proba_sorted"] = None
-        DATA["proba_mean"] = None
-
-    # Paper dates as date objects for filtering
-    DATA["paper_dates"] = []
-    for p in DATA["papers"]:
-        try:
-            DATA["paper_dates"].append(
-                datetime.strptime(p["date"], "%Y-%m-%d").date()
-            )
-        except (ValueError, KeyError):
-            DATA["paper_dates"].append(None)
-
     # Group journals by first letter for browsing
     letters = {}
     for j in DATA["active_journals"]:
@@ -222,70 +145,83 @@ def load_data(predictions_dir):
         letters.setdefault(first, []).append(j)
     DATA["journal_letters"] = dict(sorted(letters.items()))
 
-    # Load training data for search and ground-truth display
-    dataset_path = os.environ.get("TRAINING_DATASET", "labeled_dataset.json")
-    if Path(dataset_path).exists():
-        with open(dataset_path) as f:
-            training = json.load(f)
-        # Map preprint DOI → actual journal for ground truth
-        DATA["true_journal"] = {
-            p["preprint_doi"]: p["journal"] for p in training
-            if p.get("preprint_doi") and p.get("journal")
-        }
-        # Add training papers that aren't already in predictions
-        existing_dois = DATA["paper_by_doi"]
-        DATA["training_papers"] = []
-        for p in training:
-            doi = p.get("preprint_doi", "")
-            if doi and doi not in existing_dois:
-                DATA["training_papers"].append({
-                    "doi": doi,
-                    "title": p.get("title", ""),
-                    "abstract": p.get("abstract", ""),
-                    "category": p.get("category", ""),
-                    "date": p.get("date", ""),
-                    "authors": format_authors(p.get("authors")),
-                    "journal": p.get("journal", ""),
-                    "source": p.get("source", "medrxiv"),
-                })
-        # Index training papers by DOI
-        DATA["training_by_doi"] = {
-            p["doi"]: p for p in DATA["training_papers"]
-        }
-        print(f"Loaded {len(DATA['true_journal'])} ground-truth labels, "
-              f"{len(DATA['training_papers'])} training-only papers")
-    else:
-        DATA["true_journal"] = {}
-        DATA["training_papers"] = []
-        DATA["training_by_doi"] = {}
+    info = dict(serving_db().execute("SELECT key, value FROM info"))
+    DATA["index_categories"] = json.loads(info["index_categories"])
+    print(f"Loaded {info['n_true_journal']} ground-truth labels, "
+          f"{info['n_training_papers']} training-only papers")
+    print(f"Search index: {info['n_search']} papers")
 
-    # Pre-build search index: combined list with lowercased titles, sorted
-    # newest first, to avoid rebuilding on every search request
-    all_papers = list(DATA["papers"]) + DATA["training_papers"]
-    search_index = []
-    for p in all_papers:
-        title = p.get("title", "")
-        authors = format_authors(p.get("authors"))
-        search_index.append({
-            "doi": p.get("doi", ""),
-            "doi_lower": p.get("doi", "").lower(),
-            "title": title,
-            "authors": authors,
-            "search_text": (title + " " + authors).lower(),
-            "category": p.get("category", ""),
-            "date": p.get("date", ""),
-            "journal": p.get("journal") or DATA["true_journal"].get(
-                p.get("doi", "")),
-            "source": p.get("source", "medrxiv"),
-        })
-    search_index.sort(key=lambda x: x["date"], reverse=True)
-    DATA["search_index"] = search_index
-    print(f"Search index: {len(search_index)} papers")
 
-    # Title and source lookup for neighbour evidence. Points at the search
-    # index entries rather than copying them, so this costs dict overhead
-    # rather than another copy of every title.
-    DATA["index_by_doi"] = {p["doi"]: p for p in search_index}
+# ---------- Serving data (on-disk SQLite) ----------
+
+_serving_local = threading.local()
+
+
+def serving_db():
+    """Per-thread read-only connection to serving.db."""
+    conn = getattr(_serving_local, "conn", None)
+    if conn is None:
+        conn = sqlite3.connect(f"file:{DATA['serving_db_path']}?mode=ro",
+                               uri=True, check_same_thread=False)
+        _serving_local.conn = conn
+    return conn
+
+
+def paper_index(doi):
+    """Row of a prediction paper in the matrix, or None."""
+    row = serving_db().execute(
+        "SELECT max(idx) FROM papers WHERE doi = ?", (doi,)).fetchone()
+    return row[0]
+
+
+def paper_records(indices):
+    """Paper records for matrix rows, in the order given."""
+    indices = [int(i) for i in indices]
+    out = {}
+    for i in range(0, len(indices), 900):
+        chunk = indices[i:i + 900]
+        rows = serving_db().execute(
+            f"SELECT idx, rec FROM papers WHERE idx IN "
+            f"({','.join('?' * len(chunk))})", chunk).fetchall()
+        out.update((idx, json.loads(rec)) for idx, rec in rows)
+    return [out[i] for i in indices]
+
+
+def training_paper(doi):
+    """A training paper that is not in the prediction set, or None."""
+    row = serving_db().execute(
+        "SELECT rec FROM training WHERE doi = ? ORDER BY pos DESC LIMIT 1",
+        (doi,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def true_journal_of(doi):
+    """The journal a preprint was published in, or None."""
+    row = serving_db().execute(
+        "SELECT journal FROM true_journal WHERE doi = ?", (doi,)).fetchone()
+    return row[0] if row else None
+
+
+def search_entries(dois):
+    """Search-index entries for DOIs, as {doi: entry}.
+
+    Where a DOI appears twice, the later entry wins.
+    """
+    out = {}
+    for i in range(0, len(dois), 900):
+        chunk = dois[i:i + 900]
+        rows = serving_db().execute(
+            f"SELECT doi, rec FROM search WHERE doi IN "
+            f"({','.join('?' * len(chunk))}) ORDER BY pos", chunk).fetchall()
+        out.update((doi, json.loads(rec)) for doi, rec in rows)
+    return out
+
+
+def date_mask(days):
+    """Papers dated within the last `days` days."""
+    cutoff = (datetime.now() - timedelta(days=days)).date().toordinal()
+    dates = DATA["paper_dates"]
+    return (dates != serving_data.NO_DATE) & (dates >= cutoff)
 
 
 def similar_papers(paper_idx, self_doi):
@@ -300,6 +236,15 @@ def similar_papers(paper_idx, self_doi):
     if paper_idx >= journal_idx.shape[0]:
         return {}
 
+    rows = [int(r) for r in np.unique(train_idx[paper_idx]) if r >= 0]
+    nb_dois = {}
+    for i in range(0, len(rows), 900):
+        chunk = rows[i:i + 900]
+        nb_dois.update(serving_db().execute(
+            f"SELECT i, doi FROM nb_dois WHERE i IN "
+            f"({','.join('?' * len(chunk))})", chunk).fetchall())
+    entries = search_entries(list(set(nb_dois.values())))
+
     out = {}
     for slot, j in enumerate(journal_idx[paper_idx]):
         if j < 0:
@@ -308,8 +253,8 @@ def similar_papers(paper_idx, self_doi):
         for row, s in zip(train_idx[paper_idx, slot], sim[paper_idx, slot]):
             if row < 0:
                 continue
-            doi = DATA["nb_dois"][int(row)]
-            entry = DATA["index_by_doi"].get(doi)
+            doi = nb_dois[int(row)]
+            entry = entries.get(doi)
             # A paper in the training set would otherwise cite itself.
             if entry is None or doi == self_doi:
                 continue
@@ -324,17 +269,13 @@ def similar_papers(paper_idx, self_doi):
 def percentile(prob_value, j_idx):
     """Percentile rank of a probability value within its journal column.
 
-    Binary-searches the journal's quantile thresholds, which gives the same
-    "fraction of preprints scoring no higher" as searching the sorted column
-    would, at the resolution the grid was built with.
+    Binary-searches the journal's quantile thresholds, which gives the
+    "fraction of preprints scoring no higher" at the resolution the grid
+    was built with.
     """
-    if DATA["pct_thresholds"] is not None:
-        thr = DATA["pct_thresholds"][j_idx]
-        i = int(np.searchsorted(thr, prob_value, side="right"))
-        return float(DATA["pct_levels"][min(i, len(thr) - 1)])
-    sorted_col = DATA["proba_sorted"][:, j_idx]
-    rank = np.searchsorted(sorted_col, prob_value, side="right")
-    return rank / len(sorted_col) * 100
+    thr = DATA["pct_thresholds"][j_idx]
+    i = int(np.searchsorted(thr, prob_value, side="right"))
+    return float(DATA["pct_levels"][min(i, len(thr) - 1)])
 
 
 # ---------- Abstracts (on-disk SQLite/FTS5) ----------
@@ -351,6 +292,10 @@ def get_abstracts_db():
     if conn is None:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True,
                                check_same_thread=False)
+        # Keyword matches join to the matrix rows in SQL, so the matching
+        # DOIs never become Python objects.
+        conn.execute("ATTACH DATABASE ? AS srv",
+                     (f"file:{DATA['serving_db_path']}?mode=ro",))
         _abstracts_local.conn = conn
     return conn
 
@@ -395,22 +340,22 @@ def _fts_query(kw_groups):
     return " AND ".join(terms)
 
 
-def abstract_match_dois(kw_groups):
-    """Return the set of DOIs matching all keywords via FTS5.
+def abstract_match_rows(kw_groups):
+    """Matrix rows of the prediction papers matching all keywords via FTS5.
 
     Returns None when abstracts.db is unavailable, signalling callers to fall
-    back to the in-memory substring filter.
+    back to the substring filter.
     """
     conn = get_abstracts_db()
     if conn is None:
         return None
     query = _fts_query(kw_groups)
     if not query:
-        return set()
+        return np.array([], dtype=np.int64)
     rows = conn.execute(
-        "SELECT doi FROM papers_fts WHERE papers_fts MATCH ?", (query,)
-    ).fetchall()
-    return {r[0] for r in rows}
+        "SELECT p.idx FROM papers_fts f JOIN srv.papers p ON p.doi = f.doi "
+        "WHERE papers_fts MATCH ?", (query,))
+    return np.fromiter((r[0] for r in rows), dtype=np.int64)
 
 
 def get_journal_rankings(journal_name, days=None, top_k=20):
@@ -423,21 +368,16 @@ def get_journal_rankings(journal_name, days=None, top_k=20):
     if j_idx is None or DATA["proba"] is None:
         return []
 
-    proba = DATA["proba"]
-    col = proba[:, j_idx]
+    col = DATA["proba"][j_idx]
 
     # Date filter
     if days:
-        cutoff = (datetime.now() - timedelta(days=days)).date()
-        mask = np.array([
-            d is not None and d >= cutoff
-            for d in DATA["paper_dates"]
-        ])
+        mask = date_mask(days)
     else:
-        mask = np.ones(len(DATA["papers"]), dtype=bool)
+        mask = np.ones(DATA["n_papers"], dtype=bool)
 
     # Restrict to papers with predictions (proba matrix rows)
-    n_scored = DATA["proba"].shape[0]
+    n_scored = col.shape[0]
     if len(mask) > n_scored:
         mask[n_scored:] = False
 
@@ -451,10 +391,9 @@ def get_journal_rankings(journal_name, days=None, top_k=20):
 
     baseline = float(DATA["proba_mean"][j_idx]) if DATA["proba_mean"] is not None else 0
 
+    top = filtered_indices[ranked]
     results = []
-    for rank, pos in enumerate(ranked):
-        idx = filtered_indices[pos]
-        p = DATA["papers"][idx]
+    for rank, (idx, p) in enumerate(zip(top, paper_records(top))):
         prob = float(col[idx])
         results.append({
             "rank": rank + 1,
@@ -492,6 +431,17 @@ def arg_days(default=None):
     if days is None:
         return None
     return max(0, min(days, MAX_DAYS))
+
+
+def arg_top_k(default):
+    """Read a `top_k` query parameter, clamped to 0..200.
+
+    Without the lower bound, a negative value slices the ranking from the far
+    end and returns every paper but a few: a response of hundreds of
+    megabytes.
+    """
+    top_k = request.args.get("top_k", type=int, default=default)
+    return max(0, min(top_k, 200))
 
 
 def get_analytics_db():
@@ -597,7 +547,7 @@ init_analytics_db()
 def index():
     """Home page — journal search and stats."""
     # Unique categories sorted by name
-    cats = sorted({p.get("category", "") for p in DATA["papers"]} - {""})
+    cats = DATA["index_categories"]
     return render_template(
         "index.html",
         meta=DATA["meta"],
@@ -661,7 +611,7 @@ def _urlset(urls):
 @app.route("/sitemap.xml")
 def sitemap_index():
     """Sitemap index: static+journal pages, plus chunked paper pages."""
-    n_papers = len(DATA.get("papers", []))
+    n_papers = DATA["n_papers"]
     n_chunks = max(1, (n_papers + SITEMAP_CHUNK - 1) // SITEMAP_CHUNK)
     parts = ['<?xml version="1.0" encoding="UTF-8"?>',
              '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
@@ -684,13 +634,14 @@ def sitemap_pages():
 @app.route("/sitemap-papers-<int:chunk>.xml")
 def sitemap_papers(chunk):
     """One chunk of paper pages."""
-    papers = DATA.get("papers", [])
     start = chunk * SITEMAP_CHUNK
-    if chunk != 0 and start >= len(papers):
+    if chunk != 0 and start >= DATA["n_papers"]:
         abort(404)
-    subset = papers[start:start + SITEMAP_CHUNK]
-    urls = [f"{SITE_URL}/paper/" + quote(p["doi"], safe="/")
-            for p in subset if p.get("doi")]
+    rows = serving_db().execute(
+        "SELECT doi FROM papers WHERE idx >= ? AND idx < ? ORDER BY idx",
+        (start, start + SITEMAP_CHUNK)).fetchall()
+    urls = [f"{SITE_URL}/paper/" + quote(doi, safe="/")
+            for (doi,) in rows if doi]
     return _urlset(urls)
 
 
@@ -712,7 +663,7 @@ def journal_view(name):
         return redirect(target, code=301)
 
     days = arg_days()
-    top_k = min(request.args.get("top_k", type=int, default=20), 200)
+    top_k = arg_top_k(20)
 
     papers = get_journal_rankings(name, days=days, top_k=top_k)
 
@@ -739,33 +690,32 @@ def journal_view(name):
 @app.route("/paper/<path:doi>")
 def paper_view(doi):
     """Paper detail — predicted journal distribution."""
-    idx = DATA["paper_by_doi"].get(doi)
-    training_paper = DATA["training_by_doi"].get(doi)
+    idx = paper_index(doi)
+    training_rec = training_paper(doi) if idx is None else None
 
-    if idx is None and training_paper is None:
+    if idx is None and training_rec is None:
         abort(404)
 
     # Use prediction paper if available, otherwise training paper
     if idx is not None:
-        # Shallow copy + inject abstract from disk (slim papers lack it);
-        # avoids mutating the shared in-memory dict.
-        paper = dict(DATA["papers"][idx])
+        # Slim papers lack the abstract, so it comes from abstracts.db.
+        paper = paper_records([idx])[0]
         if not paper.get("abstract"):
             paper["abstract"] = get_abstracts([doi]).get(doi, "")
     else:
-        paper = training_paper
+        paper = training_rec
 
     # Ground truth: did this paper end up in a known journal?
-    true_journal = DATA["true_journal"].get(doi)
-    is_training = doi in DATA["true_journal"]
+    true_journal = true_journal_of(doi)
+    is_training = true_journal is not None
 
     # Get journal probabilities and percentiles for this paper
     predictions = []
     prediction_set_size = 0
     true_journal_rank = None
     if (idx is not None and DATA["proba"] is not None
-            and idx < DATA["proba"].shape[0]):
-        row = DATA["proba"][idx]
+            and idx < DATA["proba_by_paper"].shape[0]):
+        row = DATA["proba_by_paper"][idx]
         ranked = np.argsort(row)[::-1]
         evidence = similar_papers(idx, doi)
 
@@ -840,26 +790,29 @@ def get_feed_rankings(journal_names, days=None, top_k=50, keywords=None,
     has_journals = len(journal_indices) > 0 and DATA["proba"] is not None
 
     if has_journals:
-        proba = DATA["proba"]
-        target_probs = proba[:, journal_indices]
-        max_probs = np.max(target_probs, axis=1)
-        best_journal_local = np.argmax(target_probs, axis=1)
+        # One journal at a time, so memory stays at one row however many
+        # journals the query names (repeats included). A later journal takes
+        # a paper only when strictly higher, so ties go to the first, as
+        # argmax would.
+        max_probs = np.array(DATA["proba"][journal_indices[0]])
+        best_journal_local = np.zeros(max_probs.shape[0], dtype=np.int64)
+        for k, j in enumerate(journal_indices[1:], start=1):
+            row = DATA["proba"][j]
+            higher = row > max_probs
+            max_probs[higher] = row[higher]
+            best_journal_local[higher] = k
     elif not categories and not keywords:
         # Need at least journals, categories, or keywords
         return [], resolved
 
     # Date filter
     if days:
-        cutoff = (datetime.now() - timedelta(days=days)).date()
-        mask = np.array([
-            d is not None and d >= cutoff
-            for d in DATA["paper_dates"]
-        ])
+        mask = date_mask(days)
     else:
-        mask = np.ones(len(DATA["papers"]), dtype=bool)
+        mask = np.ones(DATA["n_papers"], dtype=bool)
 
     # Restrict to papers with predictions (proba matrix rows)
-    n_scored = DATA["proba"].shape[0] if DATA["proba"] is not None else len(DATA["papers"])
+    n_scored = DATA["proba"].shape[1] if DATA["proba"] is not None else DATA["n_papers"]
     if len(mask) > n_scored:
         mask[n_scored:] = False
 
@@ -871,64 +824,68 @@ def get_feed_rankings(journal_names, days=None, top_k=50, keywords=None,
         filtered_probs = max_probs[filtered]
         ranked = np.argsort(filtered_probs)[::-1]
     else:
-        # No journals — sort by date (newest first, already the order)
-        ranked = np.arange(len(filtered))
-        # Sort by date descending
-        dates = [DATA["paper_dates"][filtered[i]] or datetime.min.date()
-                 for i in ranked]
-        ranked = sorted(ranked, key=lambda i: dates[i], reverse=True)
+        # No journals — newest first; undated papers sort as the earliest
+        # date, and a stable sort keeps list order among equal dates.
+        dates = DATA["paper_dates"][filtered].astype(np.int64)
+        dates[dates == serving_data.NO_DATE] = datetime.min.date().toordinal()
+        ranked = np.argsort(-dates, kind="stable")
 
     # Keyword filter: every chip is an AND constraint, every word within a chip
     # must appear, matched against title/abstract/authors.
     kw_groups = [[w.lower() for w in kw.split()] for kw in keywords] if keywords else []
-    # When abstracts.db is available, resolve matching DOIs once via FTS5
+    # When abstracts.db is available, resolve matching papers once via FTS5
     # (indexed, prefix-token). Falls back to per-paper substring scan otherwise.
-    kw_dois = abstract_match_dois(kw_groups) if kw_groups else None
+    kw_rows = abstract_match_rows(kw_groups) if kw_groups else None
     # Category filter: paper must match one of the selected categories
     cat_lower = {c.lower() for c in categories} if categories else set()
 
+    # Apply the category and FTS filters to the whole ranking at once, so
+    # only the papers shown are read from disk.
+    candidates = filtered[np.asarray(ranked, dtype=np.int64)]
+    keep = np.ones(len(candidates), dtype=bool)
+    if cat_lower:
+        codes = [DATA["category_code"][c] for c in cat_lower
+                 if c in DATA["category_code"]]
+        keep &= np.isin(DATA["paper_categories"][candidates], codes)
+    if kw_rows is not None:
+        keep &= np.isin(candidates, kw_rows)
+    candidates = candidates[keep]
+
     results = []
-    for pos in ranked:
+    scan_text = bool(kw_groups) and kw_rows is None
+    for start in range(0, len(candidates), max(top_k, 1)):
         if len(results) >= top_k:
             break
-        idx = filtered[pos]
-        p = DATA["papers"][idx]
-
-        if cat_lower and p.get("category", "").lower() not in cat_lower:
-            continue
-
-        if kw_groups:
-            if kw_dois is not None:
-                if p["doi"] not in kw_dois:
-                    continue
-            else:
+        batch = candidates[start:start + top_k]
+        for idx, p in zip(batch, paper_records(batch)):
+            if len(results) >= top_k:
+                break
+            if scan_text:
                 text = (p.get("title", "") + " " + p.get("abstract", "")
                         + " " + format_authors(p.get("authors"))).lower()
                 if not all(all(w in text for w in group)
                            for group in kw_groups):
                     continue
+            if has_journals:
+                prob = float(max_probs[idx])
+                best_j = resolved[int(best_journal_local[idx])]
+            else:
+                prob = 0.0
+                best_j = ""
+            results.append({
+                "rank": len(results) + 1,
+                "doi": p["doi"],
+                "title": p.get("title", ""),
+                "abstract": p.get("abstract", ""),
+                "category": p.get("category", ""),
+                "date": p.get("date", ""),
+                "authors": p.get("authors", ""),
+                "probability": prob,
+                "matched_journal": best_j,
+                "source": p.get("source", "medrxiv"),
+            })
 
-        if has_journals:
-            prob = float(max_probs[idx])
-            best_j = resolved[int(best_journal_local[idx])]
-        else:
-            prob = 0.0
-            best_j = ""
-        results.append({
-            "rank": len(results) + 1,
-            "doi": p["doi"],
-            "title": p.get("title", ""),
-            "abstract": p.get("abstract", ""),
-            "category": p.get("category", ""),
-            "date": p.get("date", ""),
-            "authors": p.get("authors", ""),
-            "probability": prob,
-            "matched_journal": best_j,
-            "source": p.get("source", "medrxiv"),
-        })
-
-    # Note: feed (HTML + RSS) does not display abstracts, so we don't fetch
-    # them here — keeps the feed path free of per-request DB lookups.
+    # Feed (HTML + RSS) does not display abstracts, so they are not fetched.
     return results, resolved
 
 
@@ -941,7 +898,7 @@ def feed_view():
         return redirect("/")
 
     days = arg_days()
-    top_k = min(request.args.get("top_k", type=int, default=50), 200)
+    top_k = arg_top_k(50)
     keywords = request.args.getlist("kw") or None
     categories = request.args.getlist("cat") or None
     papers, resolved = get_feed_rankings(
@@ -972,7 +929,7 @@ def feed_rss():
         abort(400)
 
     days = arg_days()
-    top_k = min(request.args.get("top_k", type=int, default=50), 200)
+    top_k = arg_top_k(50)
     keywords = request.args.getlist("kw") or None
     categories = request.args.getlist("cat") or None
     papers, resolved = get_feed_rankings(
@@ -1013,7 +970,7 @@ def api_feed():
         return jsonify({"papers": [], "journals": []})
 
     days = arg_days()
-    top_k = min(request.args.get("top_k", type=int, default=50), 200)
+    top_k = arg_top_k(50)
     papers, resolved = get_feed_rankings(
         journal_names, days=days, top_k=top_k, keywords=keywords,
         categories=categories)
@@ -1209,40 +1166,34 @@ def api_search():
     journals = (exact + prefix + word_start + substring)[:15]
 
     # --- Paper search (by DOI or title) ---
-    # Uses pre-built search index (already sorted newest first)
+    # The search table is ordered newest first.
     papers = []
     is_doi = q.startswith("10.") or q_lower.startswith("doi:")
     limit = 10
 
     if is_doi:
-        for p in DATA["search_index"]:
-            if q_lower in p["doi_lower"]:
-                papers.append({
-                    "doi": p["doi"],
-                    "title": fix_title_filter(p["title"]),
-                    "authors": p["authors"],
-                    "category": p["category"],
-                    "date": p["date"],
-                    "journal": p["journal"],
-                    "source": p["source"],
-                })
-                if len(papers) >= limit:
-                    break
+        where, params = "instr(doi_lower, ?) > 0", [q_lower]
     elif len(q) >= 3:
         words = q_lower.split()
-        for p in DATA["search_index"]:
-            if all(w in p["search_text"] for w in words):
-                papers.append({
-                    "doi": p["doi"],
-                    "title": fix_title_filter(p["title"]),
-                    "authors": p["authors"],
-                    "category": p["category"],
-                    "date": p["date"],
-                    "journal": p["journal"],
-                    "source": p["source"],
-                })
-                if len(papers) >= limit:
-                    break
+        where = " AND ".join(["instr(search_text, ?) > 0"] * len(words))
+        params = words
+    else:
+        where = None
+    if where:
+        rows = serving_db().execute(
+            f"SELECT rec FROM search WHERE {where} ORDER BY pos LIMIT ?",
+            params + [limit]).fetchall()
+        for (rec,) in rows:
+            p = json.loads(rec)
+            papers.append({
+                "doi": p["doi"],
+                "title": fix_title_filter(p["title"]),
+                "authors": p["authors"],
+                "category": p["category"],
+                "date": p["date"],
+                "journal": p["journal"],
+                "source": p["source"],
+            })
 
     return jsonify({"journals": journals, "papers": papers})
 
@@ -1253,7 +1204,7 @@ def api_journal(name):
     if name not in DATA["journal_by_name"]:
         return jsonify({"error": "Journal not found"}), 404
     days = arg_days()
-    top_k = min(request.args.get("top_k", type=int, default=20), 200)
+    top_k = arg_top_k(20)
     return jsonify(get_journal_rankings(name, days=days, top_k=top_k))
 
 
