@@ -436,8 +436,9 @@ def arg_days(default=None):
 def arg_top_k(default):
     """Read a `top_k` query parameter, clamped to 0..200.
 
-    A negative value used to slice the ranking from the far end, returning
-    every paper but a few: a response of hundreds of megabytes.
+    Without the lower bound, a negative value slices the ranking from the far
+    end and returns every paper but a few: a response of hundreds of
+    megabytes.
     """
     top_k = request.args.get("top_k", type=int, default=default)
     return max(0, min(top_k, 200))

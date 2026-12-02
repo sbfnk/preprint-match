@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Build the on-disk data the web app serves from.
 
-The app used to hold every paper record, the training labels, a search index
-and the full probability matrix on the Python heap, about 1.7GB in all. This
-turns the same inputs into files the app reads on demand, so its heap holds
-only small per-paper arrays:
+Held on the Python heap, the paper records, training labels, search index and
+probability matrix come to about 1.7GB. This turns them into files the app
+reads on demand, so its heap holds only small per-paper arrays:
 
   * ``proba_by_journal.npy`` — the probability matrix stored journal by
     journal, memory-mapped by the app. A journal page reads one contiguous
@@ -16,9 +15,9 @@ only small per-paper arrays:
     means, percentile thresholds, paper dates and categories.
   * ``nb_*.npy`` — neighbour evidence arrays, memory-mapped.
 
-Duplicate journal columns are merged here, before the matrix is transposed,
-with exactly the arithmetic the app used to do at boot, so that every value it
-shows stays the same.
+Duplicate journal columns are merged here, before the matrix is transposed and
+before the journal means and percentile thresholds are computed from it, so
+the app reads the merged values without changing any of them.
 
 Usage:
   python3 serving_data.py --predictions-dir predictions \\
