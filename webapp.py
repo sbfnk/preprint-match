@@ -10,7 +10,6 @@ Usage:
   python3 webapp.py --predictions-dir predictions
 """
 
-import html
 import json
 import argparse
 import os
