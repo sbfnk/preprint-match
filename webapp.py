@@ -787,9 +787,17 @@ def get_feed_rankings(journal_names, days=None, top_k=50, keywords=None,
     has_journals = len(journal_indices) > 0 and DATA["proba"] is not None
 
     if has_journals:
-        target_probs = DATA["proba"][journal_indices]
-        max_probs = np.max(target_probs, axis=0)
-        best_journal_local = np.argmax(target_probs, axis=0)
+        # One journal at a time, so memory stays at one row however many
+        # journals the query names (repeats included). A later journal takes
+        # a paper only when strictly higher, so ties go to the first, as
+        # argmax would.
+        max_probs = np.array(DATA["proba"][journal_indices[0]])
+        best_journal_local = np.zeros(max_probs.shape[0], dtype=np.int64)
+        for k, j in enumerate(journal_indices[1:], start=1):
+            row = DATA["proba"][j]
+            higher = row > max_probs
+            max_probs[higher] = row[higher]
+            best_journal_local[higher] = k
     elif not categories and not keywords:
         # Need at least journals, categories, or keywords
         return [], resolved
