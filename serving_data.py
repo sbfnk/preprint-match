@@ -263,7 +263,8 @@ def build(predictions_dir, training_path):
         # ranking, which is the same on every request: sorting it here saves
         # a sort of every paper per page view. The sort is the one the app
         # would run, so ties fall in the same order.
-        top_ranked = np.empty((proba.shape[1], TOP_RANKED), dtype=np.int32)
+        top_ranked = np.empty((proba.shape[1], min(TOP_RANKED, proba.shape[0])),
+                              dtype=np.int32)
         step = 128
         for j in range(0, proba.shape[1], step):
             block = np.ascontiguousarray(proba[:, j:j + step].T)
