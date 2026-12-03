@@ -13,9 +13,12 @@ reads on demand, so its heap holds only small per-paper arrays:
     and a crawler would need the whole matrix in page cache. The kernel keeps
     the pages it reads as cache and drops them under memory pressure.
   * ``serving.db`` — SQLite with the paper records, training-only papers,
-    ground-truth labels, the search index and the neighbour DOIs.
+    ground-truth labels, the search index (with a trigram index over its
+    text), the neighbour DOIs and the paper sitemaps, stored with the site
+    URL left out so serving one does not quote and escape 40,000 DOIs.
   * ``serving_arrays.npz`` — small arrays the app keeps in memory: journal
-    means, percentile thresholds, paper dates and categories.
+    means, percentile thresholds, each journal's top-ranked papers, paper
+    dates and categories, and the rows that share a DOI.
   * ``nb_*.npy`` — neighbour evidence arrays, memory-mapped.
 
 Duplicate journal columns are merged here, before the matrix is transposed and
@@ -28,6 +31,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import html
 import json
 import os
@@ -35,6 +39,8 @@ import sqlite3
 import sys
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
+from xml.sax.saxutils import escape
 
 import numpy as np
 
@@ -43,6 +49,16 @@ PROBA_BY_PAPER_FILE = "proba_by_paper.npy"
 DB_FILE = "serving.db"
 ARRAYS_FILE = "serving_arrays.npz"
 NB_FILES = ("nb_journal_idx.npy", "nb_train_idx.npy", "nb_sim.npy")
+# Raised whenever the built files change shape, so a copy built by older code
+# is rebuilt even when it is newer than its inputs.
+SCHEMA_VERSION = "4"
+# Journal pages list at most this many papers (webapp.arg_top_k).
+TOP_RANKED = 200
+# Max URLs per sitemap file (the spec caps at 50,000).
+SITEMAP_CHUNK = 40000
+# Stands for the site URL in stored sitemaps; quote() escapes braces, so no
+# DOI can produce it.
+SITE_PLACEHOLDER = "{site}"
 # Paper dates are kept as proleptic ordinals; a paper without a parseable
 # date gets this, which no date filter can pass.
 NO_DATE = -1
@@ -61,6 +77,30 @@ def format_authors(authors):
             for a in authors if isinstance(a, dict)
         )
     return authors or ""
+
+
+def doi_fingerprint(dois):
+    """Hash of a DOI list, order included.
+
+    precompute.py stores it in abstracts.db and this build in serving.db; when
+    the two agree, full-text search row i + 1 is matrix row i.
+    """
+    return hashlib.sha256(json.dumps(list(dois)).encode()).hexdigest()
+
+
+def duplicate_doi_rows(dois):
+    """Matrix rows whose DOI appears more than once, with a group per DOI.
+
+    Returns (rows, groups), rows ascending; rows sharing a DOI share a group.
+    """
+    first = {}
+    groups = {}
+    for i, doi in enumerate(dois):
+        groups.setdefault(first.setdefault(doi, i), []).append(i)
+    pairs = sorted((i, g) for g, members in groups.items()
+                   if len(members) > 1 for i in members)
+    return (np.array([i for i, _ in pairs], dtype=np.int32),
+            np.array([g for _, g in pairs], dtype=np.int32))
 
 
 def load_journals(d):
@@ -111,7 +151,18 @@ def is_current(predictions_dir, training_path):
     if not all(f.exists() for f in built):
         return False
     oldest = min(f.stat().st_mtime for f in built)
-    return all(f.stat().st_mtime <= oldest for f in _inputs(d, training_path))
+    if not all(f.stat().st_mtime <= oldest for f in _inputs(d, training_path)):
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{d / DB_FILE}?mode=ro", uri=True)
+        try:
+            row = conn.execute("SELECT value FROM info "
+                               "WHERE key = 'schema_version'").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    return row is not None and row[0] == SCHEMA_VERSION
 
 
 def _search_entry(p, true_journal):
@@ -129,6 +180,42 @@ def _search_entry(p, true_journal):
     }
 
 
+def _build_trigram_index(conn):
+    """Index every three-character run of the search text, if SQLite can.
+
+    The paper search asks for papers containing every trigram of its words
+    and then checks the words themselves, so a rare word finds its few papers
+    without a scan. Nothing but row numbers is stored (no content, no
+    positions). Returns False when this SQLite lacks the trigram tokenizer;
+    the search then scans search_text instead.
+    """
+    try:
+        conn.execute(
+            "CREATE VIRTUAL TABLE search_tri USING fts5(search_text, "
+            "content='', detail='none', columnsize=0, tokenize='trigram')")
+    except sqlite3.OperationalError:
+        return False
+    conn.execute("INSERT INTO search_tri (rowid, search_text) "
+                 "SELECT pos + 1, search_text FROM search_text")
+    conn.execute("INSERT INTO search_tri (search_tri) VALUES ('optimize')")
+    return True
+
+
+def sitemap_bodies(dois):
+    """The <url> lines of each paper sitemap, the site URL left as a
+    placeholder.
+
+    escape() replaces character by character, so escaping the site URL
+    separately when the app serves a chunk gives the same bytes as escaping
+    the whole URL.
+    """
+    for start in range(0, max(len(dois), 1), SITEMAP_CHUNK):
+        yield start // SITEMAP_CHUNK, "\n".join(
+            f"<url><loc>{SITE_PLACEHOLDER}"
+            f"{escape('/paper/' + quote(doi, safe='/'))}</loc></url>"
+            for doi in dois[start:start + SITEMAP_CHUNK] if doi)
+
+
 def build(predictions_dir, training_path):
     d = Path(predictions_dir)
     journals = load_journals(d)
@@ -138,7 +225,7 @@ def build(predictions_dir, training_path):
         papers = json.load(f)
 
     # --- Probability matrix, merged then stored journal by journal ---
-    proba_mean = pct_levels = pct_thresholds = None
+    proba_mean = pct_levels = pct_thresholds = top_ranked = None
     proba_path = d / "proba_matrix.npz"
     if proba_path.exists():
         proba = np.load(proba_path)["proba"]
@@ -172,9 +259,18 @@ def build(predictions_dir, training_path):
         out = np.lib.format.open_memmap(
             tmp, mode="w+", dtype=proba.dtype,
             shape=(proba.shape[1], proba.shape[0]))
+        # An unfiltered journal page shows the head of the journal's full
+        # ranking, which is the same on every request: sorting it here saves
+        # a sort of every paper per page view. The sort is the one the app
+        # would run, so ties fall in the same order.
+        top_ranked = np.empty((proba.shape[1], min(TOP_RANKED, proba.shape[0])),
+                              dtype=np.int32)
         step = 128
         for j in range(0, proba.shape[1], step):
-            out[j:j + step] = proba[:, j:j + step].T
+            block = np.ascontiguousarray(proba[:, j:j + step].T)
+            out[j:j + step] = block
+            for k, row in enumerate(block):
+                top_ranked[j + k] = np.argsort(row)[::-1][:TOP_RANKED]
         out.flush()
         del out
         os.replace(tmp, d / PROBA_FILE)
@@ -195,6 +291,8 @@ def build(predictions_dir, training_path):
     categories = np.array([cat_code[p.get("category", "").lower()]
                            for p in papers], dtype=np.int32)
     index_categories = sorted({p.get("category", "") for p in papers} - {""})
+    paper_dois = [p.get("doi", "") for p in papers]
+    dup_rows, dup_groups = duplicate_doi_rows(paper_dois)
 
     # --- Neighbour evidence ---
     nb_path = d / "neighbours.npz"
@@ -258,10 +356,14 @@ def build(predictions_dir, training_path):
         CREATE TABLE training (pos INTEGER PRIMARY KEY, doi TEXT, rec TEXT);
         CREATE TABLE true_journal (doi TEXT PRIMARY KEY, journal TEXT)
             WITHOUT ROWID;
-        CREATE TABLE search (pos INTEGER PRIMARY KEY, doi TEXT,
-            doi_lower TEXT, search_text TEXT, rec TEXT);
+        CREATE TABLE search (pos INTEGER PRIMARY KEY, doi TEXT, rec TEXT);
+        CREATE TABLE search_text (pos INTEGER PRIMARY KEY,
+            search_text TEXT);
+        CREATE TABLE search_doi_lower (pos INTEGER PRIMARY KEY,
+            doi_lower TEXT);
         CREATE TABLE nb_dois (i INTEGER PRIMARY KEY, doi TEXT);
         CREATE TABLE info (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE sitemap (chunk INTEGER PRIMARY KEY, body TEXT);
     """)
     conn.executemany("INSERT INTO papers VALUES (?, ?, ?)",
                      ((i, p["doi"], json.dumps(p))
@@ -271,18 +373,32 @@ def build(predictions_dir, training_path):
                       for i, p in enumerate(training_papers)))
     conn.executemany("INSERT INTO true_journal VALUES (?, ?)",
                      true_journal.items())
+    # The text the paper search filters on sits in tables of its own, so a
+    # search that finds little scans tens of megabytes rather than every
+    # record.
     conn.executemany(
-        "INSERT INTO search VALUES (?, ?, ?, ?, ?)",
-        ((i, s["doi"], s["doi"].lower(), s["search_text"],
+        "INSERT INTO search VALUES (?, ?, ?)",
+        ((i, s["doi"],
           json.dumps({k: s[k] for k in ("doi", "title", "authors", "category",
                                         "date", "journal", "source")}))
          for i, s in enumerate(search)))
+    conn.executemany("INSERT INTO search_text VALUES (?, ?)",
+                     ((i, s["search_text"])
+                      for i, s in enumerate(search)))
+    conn.executemany("INSERT INTO search_doi_lower VALUES (?, ?)",
+                     ((i, s["doi"].lower()) for i, s in enumerate(search)))
+    has_trigram = _build_trigram_index(conn)
+    conn.executemany("INSERT INTO sitemap VALUES (?, ?)",
+                     sitemap_bodies([p["doi"] for p in papers]))
     conn.executemany("INSERT INTO nb_dois VALUES (?, ?)", enumerate(nb_dois))
     conn.executemany("INSERT INTO info VALUES (?, ?)", [
         ("index_categories", json.dumps(index_categories)),
         ("n_true_journal", str(len(true_journal))),
         ("n_training_papers", str(len(training_papers))),
         ("n_search", str(len(search))),
+        ("dois_sha256", doi_fingerprint(paper_dois)),
+        ("search_trigram", "1" if has_trigram else "0"),
+        ("schema_version", SCHEMA_VERSION),
     ])
     conn.executescript("""
         CREATE INDEX papers_doi ON papers (doi);
@@ -294,11 +410,12 @@ def build(predictions_dir, training_path):
 
     np.savez(d / (ARRAYS_FILE[:-4] + ".tmp.npz"),
              dates=dates, categories=categories,
+             dup_rows=dup_rows, dup_groups=dup_groups,
              category_names=np.array(cat_names, dtype=str),
              has_proba=np.array(proba_mean is not None),
              has_neighbours=np.array(has_nb),
              **({"proba_mean": proba_mean, "pct_levels": pct_levels,
-                 "pct_thresholds": pct_thresholds}
+                 "pct_thresholds": pct_thresholds, "top_ranked": top_ranked}
                 if proba_mean is not None else {}))
     os.replace(tmp_db, d / DB_FILE)
     os.replace(d / (ARRAYS_FILE[:-4] + ".tmp.npz"), d / ARRAYS_FILE)

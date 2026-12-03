@@ -101,9 +101,11 @@ def load_data(predictions_dir):
         DATA["proba_mean"] = arrays["proba_mean"]
         DATA["pct_levels"] = arrays["pct_levels"]
         DATA["pct_thresholds"] = arrays["pct_thresholds"]
+        DATA["top_ranked"] = arrays["top_ranked"]
     else:
         DATA["proba"] = DATA["proba_by_paper"] = DATA["proba_mean"] = None
         DATA["pct_levels"] = DATA["pct_thresholds"] = None
+        DATA["top_ranked"] = None
 
     # Neighbour evidence: for each paper's top journals, the training papers
     # from those journals that sit closest to it in the embedding space.
@@ -147,6 +149,24 @@ def load_data(predictions_dir):
 
     info = dict(serving_db().execute("SELECT key, value FROM info"))
     DATA["index_categories"] = json.loads(info["index_categories"])
+    DATA["search_trigram"] = info.get("search_trigram") == "1"
+
+    # Keyword matches map to matrix rows by FTS rowid only when abstracts.db
+    # was written from the same paper list; otherwise they go through the DOI.
+    DATA["fts_rowid_is_row"] = False
+    if DATA["abstracts_db_path"] and info.get("dois_sha256"):
+        conn = sqlite3.connect(f"file:{DATA['abstracts_db_path']}?mode=ro",
+                               uri=True)
+        try:
+            row = conn.execute("SELECT value FROM info "
+                               "WHERE key = 'dois_sha256'").fetchone()
+        except sqlite3.OperationalError:
+            row = None
+        conn.close()
+        DATA["fts_rowid_is_row"] = (row is not None
+                                    and row[0] == info["dois_sha256"])
+        DATA["dup_rows"] = arrays["dup_rows"]
+        DATA["dup_groups"] = arrays["dup_groups"]
     print(f"Loaded {info['n_true_journal']} ground-truth labels, "
           f"{info['n_training_papers']} training-only papers")
     print(f"Search index: {info['n_search']} papers")
@@ -352,6 +372,17 @@ def abstract_match_rows(kw_groups):
     query = _fts_query(kw_groups)
     if not query:
         return np.array([], dtype=np.int64)
+    if DATA["fts_rowid_is_row"]:
+        rows = conn.execute(
+            "SELECT rowid FROM papers_fts WHERE papers_fts MATCH ?", (query,))
+        matched = np.fromiter((r[0] for r in rows), dtype=np.int64) - 1
+        # A DOI join would also return every other row with a matched DOI.
+        dup_rows, dup_groups = DATA["dup_rows"], DATA["dup_groups"]
+        if len(dup_rows):
+            groups = dup_groups[np.isin(dup_rows, matched)]
+            matched = np.concatenate(
+                [matched, dup_rows[np.isin(dup_groups, groups)]])
+        return matched
     rows = conn.execute(
         "SELECT p.idx FROM papers_fts f JOIN srv.papers p ON p.doi = f.doi "
         "WHERE papers_fts MATCH ?", (query,))
@@ -386,8 +417,11 @@ def get_journal_rankings(journal_name, days=None, top_k=20):
     if len(filtered_indices) == 0:
         return []
 
-    filtered_probs = col[filtered_indices]
-    ranked = np.argsort(filtered_probs)[::-1][:top_k]
+    if not days and top_k <= DATA["top_ranked"].shape[1]:
+        ranked = DATA["top_ranked"][j_idx][:top_k].astype(np.int64)
+    else:
+        filtered_probs = col[filtered_indices]
+        ranked = np.argsort(filtered_probs)[::-1][:top_k]
 
     baseline = float(DATA["proba_mean"][j_idx]) if DATA["proba_mean"] is not None else 0
 
@@ -579,8 +613,7 @@ def about():
 
 # ---------- SEO / crawler endpoints ----------
 
-# Max URLs per sitemap file (the spec caps at 50,000).
-SITEMAP_CHUNK = 40000
+SITEMAP_CHUNK = serving_data.SITEMAP_CHUNK
 
 
 @app.route("/favicon.ico")
@@ -607,10 +640,11 @@ def robots_txt():
     return Response("\n".join(lines), mimetype="text/plain")
 
 
-def _urlset(urls):
+def _urlset(entries):
+    """A urlset sitemap around already escaped <url> lines."""
     parts = ['<?xml version="1.0" encoding="UTF-8"?>',
              '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">']
-    parts += [f"<url><loc>{escape(u)}</loc></url>" for u in urls]
+    parts += entries
     parts.append("</urlset>")
     return Response("\n".join(parts), mimetype="application/xml")
 
@@ -635,7 +669,7 @@ def sitemap_pages():
     urls = [f"{SITE_URL}/", f"{SITE_URL}/about", f"{SITE_URL}/feed"]
     urls += [f"{SITE_URL}/journal/" + quote(j["name"], safe="")
              for j in DATA["active_journals"]]
-    return _urlset(urls)
+    return _urlset([f"<url><loc>{escape(u)}</loc></url>" for u in urls])
 
 
 @app.route("/sitemap-papers-<int:chunk>.xml")
@@ -644,12 +678,12 @@ def sitemap_papers(chunk):
     start = chunk * SITEMAP_CHUNK
     if chunk != 0 and start >= DATA["n_papers"]:
         abort(404)
-    rows = serving_db().execute(
-        "SELECT doi FROM papers WHERE idx >= ? AND idx < ? ORDER BY idx",
-        (start, start + SITEMAP_CHUNK)).fetchall()
-    urls = [f"{SITE_URL}/paper/" + quote(doi, safe="/")
-            for (doi,) in rows if doi]
-    return _urlset(urls)
+    row = serving_db().execute(
+        "SELECT body FROM sitemap WHERE chunk = ?", (chunk,)).fetchone()
+    if not row or not row[0]:
+        return _urlset([])
+    return _urlset([row[0].replace(serving_data.SITE_PLACEHOLDER,
+                                   escape(SITE_URL))])
 
 
 @app.route("/journal/<path:name>")
@@ -800,14 +834,19 @@ def get_feed_rankings(journal_names, days=None, top_k=50, keywords=None,
         # One journal at a time, so memory stays at one row however many
         # journals the query names (repeats included). A later journal takes
         # a paper only when strictly higher, so ties go to the first, as
-        # argmax would.
-        max_probs = np.array(DATA["proba"][journal_indices[0]])
-        best_journal_local = np.zeros(max_probs.shape[0], dtype=np.int64)
+        # argmax would. The comparisons run in float32, which numpy does far
+        # faster than float16 and which holds every float16 value exactly;
+        # the result goes back to float16 so the ranking sorts the same values.
+        first = DATA["proba"][journal_indices[0]]
+        max32 = first.astype(np.float32)
+        best_journal_local = np.zeros(max32.shape[0], dtype=np.int64)
+        row32 = np.empty_like(max32)
         for k, j in enumerate(journal_indices[1:], start=1):
-            row = DATA["proba"][j]
-            higher = row > max_probs
-            max_probs[higher] = row[higher]
+            np.copyto(row32, DATA["proba"][j])
+            higher = row32 > max32
+            np.copyto(max32, row32, where=higher)
             best_journal_local[higher] = k
+        max_probs = max32.astype(first.dtype)
     elif not categories and not keywords:
         # Need at least journals, categories, or keywords
         return [], resolved
@@ -827,7 +866,13 @@ def get_feed_rankings(journal_names, days=None, top_k=50, keywords=None,
     if len(filtered) == 0:
         return [], resolved
 
-    if has_journals:
+    if (has_journals and len(journal_indices) == 1 and not days
+            and not keywords and not categories
+            and top_k <= DATA["top_ranked"].shape[1]):
+        # Nothing filters the ranking and only the first top_k are shown.
+        ranked = DATA["top_ranked"][journal_indices[0]][:top_k].astype(
+            np.int64)
+    elif has_journals:
         filtered_probs = max_probs[filtered]
         ranked = np.argsort(filtered_probs)[::-1]
     else:
@@ -855,7 +900,9 @@ def get_feed_rankings(journal_names, days=None, top_k=50, keywords=None,
                  if c in DATA["category_code"]]
         keep &= np.isin(DATA["paper_categories"][candidates], codes)
     if kw_rows is not None:
-        keep &= np.isin(candidates, kw_rows)
+        is_match = np.zeros(DATA["n_papers"], dtype=bool)
+        is_match[kw_rows] = True
+        keep &= is_match[candidates]
     candidates = candidates[keep]
 
     results = []
@@ -1197,17 +1244,30 @@ def api_search():
     is_doi = q.startswith("10.") or q_lower.startswith("doi:")
     limit = 10
 
+    hits = None
     if is_doi:
-        where, params = "instr(doi_lower, ?) > 0", [q_lower]
+        hits = ("SELECT pos FROM search_doi_lower "
+                "WHERE instr(doi_lower, ?) > 0 ORDER BY pos LIMIT ?")
+        params = [q_lower]
     elif len(q) >= 3:
         words = q_lower.split()
-        where = " AND ".join(["instr(search_text, ?) > 0"] * len(words))
-        params = words
-    else:
-        where = None
-    if where:
+        where = " AND ".join(["instr(t.search_text, ?) > 0"] * len(words))
+        trigrams = _trigram_query(words) if DATA["search_trigram"] else ""
+        if trigrams:
+            # Every trigram of every word must occur: a superset of the
+            # papers containing the words, which instr() then settles.
+            # Trigram row pos + 1 is search row pos.
+            hits = (f"SELECT t.pos FROM search_tri(?) AS tri "
+                    f"JOIN search_text t ON t.pos = tri.rowid - 1 "
+                    f"WHERE {where} ORDER BY tri.rowid LIMIT ?")
+            params = [trigrams] + words
+        else:
+            hits = (f"SELECT t.pos FROM search_text t WHERE {where} "
+                    f"ORDER BY t.pos LIMIT ?")
+            params = words
+    if hits:
         rows = serving_db().execute(
-            f"SELECT rec FROM search WHERE {where} ORDER BY pos LIMIT ?",
+            f"SELECT rec FROM search WHERE pos IN ({hits}) ORDER BY pos",
             params + [limit]).fetchall()
         for (rec,) in rows:
             p = json.loads(rec)
@@ -1222,6 +1282,15 @@ def api_search():
             })
 
     return jsonify({"journals": journals, "papers": papers})
+
+
+def _trigram_query(words):
+    """FTS5 query ANDing every trigram of the words of three or more
+    characters, or "" when no word is that long."""
+    trigrams = dict.fromkeys(
+        '"' + w[i:i + 3].replace('"', '""') + '"'
+        for w in words if len(w) >= 3 for i in range(len(w) - 2))
+    return " AND ".join(trigrams)
 
 
 @app.route("/api/journal/<path:name>")
