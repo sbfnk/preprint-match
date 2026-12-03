@@ -1109,6 +1109,11 @@ LIKELY_PERSON = (
 )
 
 
+# The deploy that added the sponsor-click beacon; the clicks table records no
+# start of its own, and the rate needs one.
+SPONSOR_CLICKS_FROM = "2026-12-02 22:45:00"
+
+
 @app.route("/stats")
 @require_stats_auth
 def stats():
@@ -1134,23 +1139,21 @@ def stats():
         "SELECT MIN(timestamp) FROM hits WHERE internal IS NOT NULL"
     ).fetchone()[0]
 
-    sponsor_period, sponsor_total, sponsor_since = conn.execute(
-        "SELECT COALESCE(SUM(timestamp >= ?), 0), COUNT(*), MIN(timestamp) "
-        "FROM clicks WHERE target = 'sponsor'",
-        (cutoff,),
+    # Views from before the sponsor link was tracked would dilute the rate, so
+    # both clicks and views count from SPONSOR_CLICKS_FROM on.
+    rate_from = max(cutoff, SPONSOR_CLICKS_FROM)
+    sponsor_period, sponsor_total = conn.execute(
+        "SELECT COALESCE(SUM(timestamp >= ?), 0), COUNT(*) "
+        "FROM clicks WHERE target = 'sponsor' AND timestamp >= ?",
+        (rate_from, SPONSOR_CLICKS_FROM),
     ).fetchone()
-    # Views from before the first click would dilute the rate, so it only
-    # counts likely people from then on.
-    sponsor_people = 0
-    sponsor_rate_from = None
-    if sponsor_since and sponsor_since > cutoff:
-        sponsor_rate_from = sponsor_since[:10]
-    if sponsor_since:
-        sponsor_people = conn.execute(
-            f"SELECT COALESCE(SUM({LIKELY_PERSON}), 0) FROM hits "
-            "WHERE timestamp >= ?",
-            (max(cutoff, sponsor_since),),
-        ).fetchone()[0]
+    sponsor_since = SPONSOR_CLICKS_FROM[:10]
+    sponsor_rate_from = sponsor_since if SPONSOR_CLICKS_FROM > cutoff else None
+    sponsor_people = conn.execute(
+        f"SELECT COALESCE(SUM({LIKELY_PERSON}), 0) FROM hits "
+        "WHERE timestamp >= ?",
+        (rate_from,),
+    ).fetchone()[0]
 
     pages = conn.execute(
         "SELECT path, COUNT(*) as count "
