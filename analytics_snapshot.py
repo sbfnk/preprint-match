@@ -99,15 +99,23 @@ def pull_live_db(dest):
     return dest
 
 
+def likely_person_sql(conn):
+    """SQL condition for a view that is likely a person, as on the /stats page.
+
+    A view counts when it arrived from another site or from another page of
+    this one. Scrapers request each page cold, with no referrer. A copy of the
+    DB from before the `internal` and `automated` columns existed can only use
+    the referrer.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(hits)")}
+    if {"internal", "automated"} <= columns:
+        return ("(COALESCE(automated, 0) = 0 AND (COALESCE(referrer, '') != '' "
+                "OR COALESCE(internal, 0) = 1))")
+    return "(COALESCE(referrer, '') != '')"
+
+
 def q(conn, sql, params=()):
     return conn.execute(sql, params).fetchall()
-
-
-def bar(n, total, width=24):
-    if not total:
-        return ""
-    filled = round(width * n / total)
-    return "█" * filled + "·" * (width - filled)
 
 
 def report(db_path):
@@ -126,12 +134,33 @@ def report(db_path):
     p("")
 
     # --- This week vs last week (rolling 7-day windows) ---
-    def window(days_ago_start, days_ago_end):
+    person = likely_person_sql(conn)
+    # Rows from before the `internal` flag existed count in-site browsing as
+    # no referrer, so "likely people" is only comparable from this date on.
+    if "internal" in person:
+        classified_since = (q(conn,
+            "SELECT MIN(timestamp) FROM hits WHERE internal IS NOT NULL")[0][0]
+            or "")[:10]
+    else:
+        classified_since = ""
+
+    def unclassified_note(since):
+        if not classified_since:
+            p("- This database does not record whether a view came from "
+              "another page of the site, so browsing within the site counts "
+              "as no referrer and likely people are undercounted.")
+        elif classified_since > since:
+            p(f"- Views recorded before {classified_since} do not say whether "
+              "they came from another page of the site, so on those days "
+              "browsing within the site counts as no referrer and likely "
+              "people are undercounted.")
+
+    def window(days_ago_start, days_ago_end, where="1"):
         start = (now - timedelta(days=days_ago_start)).strftime("%Y-%m-%d %H:%M:%S")
         end = (now - timedelta(days=days_ago_end)).strftime("%Y-%m-%d %H:%M:%S")
         return q(conn,
-            "SELECT COUNT(*) FROM hits WHERE timestamp >= ? AND timestamp < ?",
-            (start, end))[0][0]
+            f"SELECT COUNT(*) FROM hits WHERE timestamp >= ? AND timestamp < ? "
+            f"AND {where}", (start, end))[0][0]
 
     this_week = window(7, 0)
     last_week = window(14, 7)
@@ -148,6 +177,10 @@ def report(db_path):
     p(f"- **{this_week:,}** hits in the last 7 days — {change}")
     p(f"- Previous three 7-day windows: {prev_week:,} → {last_week:,} → **{this_week:,}**")
     p(f"- Daily average (last 7d): **{this_week / 7:.0f}**/day")
+    people_week, people_last = window(7, 0, person), window(14, 7, person)
+    p(f"- Likely people (arrived from a link or another page here): "
+      f"**{people_week:,}** in the last 7 days, {people_last:,} in the 7 before")
+    unclassified_note((now - timedelta(days=14)).strftime("%Y-%m-%d"))
     # Databases from before click tracking have no clicks table.
     if q(conn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='clicks'"):
         since7 = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
@@ -161,14 +194,17 @@ def report(db_path):
     # --- Daily trend, last 14 days ---
     p("## Daily hits (last 14 days)")
     p("")
+    p("Likely people (█) and views with no referrer (·), mostly crawlers.")
+    p("")
     p("```")
     since = (now - timedelta(days=14)).strftime("%Y-%m-%d")
     daily = q(conn,
-        "SELECT DATE(timestamp) d, COUNT(*) c FROM hits WHERE timestamp >= ? "
-        "GROUP BY d ORDER BY d", (since,))
-    dmax = max((c for _, c in daily), default=1)
-    for d, c in daily:
-        p(f"{d}  {c:>4}  {bar(c, dmax)}")
+        f"SELECT DATE(timestamp) d, COUNT(*) c, SUM({person}) h FROM hits "
+        "WHERE timestamp >= ? GROUP BY d ORDER BY d", (since,))
+    dmax = max((c for _, c, _ in daily), default=1)
+    for d, c, h in daily:
+        p(f"{d}  {c:>5}  {h:>5}  " + "█" * round(24 * h / dmax)
+          + "·" * (round(24 * c / dmax) - round(24 * h / dmax)))
     p("```")
     p("")
 
