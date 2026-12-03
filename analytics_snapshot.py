@@ -4,7 +4,8 @@
 Reads the analytics `hits` table and emits a Markdown report: this-week-vs-last-week,
 recent trend, traffic-channel breakdown, top referrers and pages, regions and devices,
 and, from the `traffic` table, which page types and clients account for the
-requests and response bytes.
+requests and response bytes, and from the `networks` table, how concentrated
+the requests are by client network.
 
 Usage:
     # Analyse a local copy of the DB
@@ -290,6 +291,7 @@ def report(db_path):
     p("")
 
     traffic_section(conn, now, p)
+    networks_section(conn, now, p)
 
     conn.close()
     return "\n".join(out)
@@ -342,6 +344,57 @@ def traffic_section(conn, now, p):
                 p(f"| {name} | {b / 1e6:,.1f} | {100 * b / (total_bytes or 1):.0f}% "
                   f"| {r:,} | {100 * r / total_req:.0f}% |")
             p("")
+
+
+def networks_section(conn, now, p):
+    """How concentrated requests are by client network, last 7 days.
+
+    A per-network rate limit only helps if a few networks send most of the
+    requests; this shows whether they do, for all clients and for those that
+    call themselves browsers.
+    """
+    p("## Requests by network (last 7 days)")
+    p("")
+    if not q(conn, "SELECT 1 FROM sqlite_master "
+                   "WHERE type='table' AND name='networks'"):
+        p("This database has no `networks` table: it predates the "
+          "per-network tally.")
+        p("")
+        return
+    since = (now - timedelta(days=6)).strftime("%Y-%m-%d")
+    for label, where in (("All clients", ""),
+                         ("Browsers", "AND client = 'browser'")):
+        counts = [r for (r,) in q(conn,
+            f"SELECT SUM(requests) r FROM networks WHERE day >= ? {where} "
+            f"GROUP BY network ORDER BY r DESC", (since,))]
+        total = sum(counts)
+        if not total:
+            p(f"- {label}: no requests")
+            continue
+        shares = ", ".join(
+            f"busiest {n}: {100 * sum(counts[:n]) / total:.0f}%"
+            for n in (10, 100) if len(counts) > n)
+        p(f"- {label}: {total:,} requests from {len(counts):,} networks"
+          + (f" ({shares})" if shares else ""))
+    p("")
+    rows = q(conn,
+        "SELECT network, SUM(requests) r, SUM(bytes) b FROM networks "
+        "WHERE day >= ? GROUP BY network ORDER BY r DESC LIMIT 15", (since,))
+    if not rows:
+        return
+    total = q(conn, "SELECT SUM(requests) FROM networks WHERE day >= ?",
+              (since,))[0][0]
+    p("| Network | Requests | Share | MB | Clients |")
+    p("|---|---:|---:|---:|---|")
+    for network, r, b in rows:
+        clients = q(conn,
+            "SELECT client, SUM(requests) c FROM networks "
+            "WHERE day >= ? AND network = ? GROUP BY client "
+            "ORDER BY c DESC LIMIT 3", (since, network))
+        names = ", ".join(f"{c} {n:,}" for c, n in clients)
+        p(f"| {network} | {r:,} | {100 * r / total:.0f}% "
+          f"| {b / 1e6:,.1f} | {names} |")
+    p("")
 
 
 def agents_report(db):
