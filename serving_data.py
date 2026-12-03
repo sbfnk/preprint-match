@@ -13,7 +13,8 @@ reads on demand, so its heap holds only small per-paper arrays:
     and a crawler would need the whole matrix in page cache. The kernel keeps
     the pages it reads as cache and drops them under memory pressure.
   * ``serving.db`` — SQLite with the paper records, training-only papers,
-    ground-truth labels, the search index and the neighbour DOIs.
+    ground-truth labels, the search index (with a trigram index over its
+    text) and the neighbour DOIs.
   * ``serving_arrays.npz`` — small arrays the app keeps in memory: journal
     means, percentile thresholds, paper dates and categories, and the rows
     that share a DOI.
@@ -45,6 +46,9 @@ PROBA_BY_PAPER_FILE = "proba_by_paper.npy"
 DB_FILE = "serving.db"
 ARRAYS_FILE = "serving_arrays.npz"
 NB_FILES = ("nb_journal_idx.npy", "nb_train_idx.npy", "nb_sim.npy")
+# Raised whenever the built files change shape, so a copy built by older code
+# is rebuilt even when it is newer than its inputs.
+SCHEMA_VERSION = "2"
 # Paper dates are kept as proleptic ordinals; a paper without a parseable
 # date gets this, which no date filter can pass.
 NO_DATE = -1
@@ -137,7 +141,18 @@ def is_current(predictions_dir, training_path):
     if not all(f.exists() for f in built):
         return False
     oldest = min(f.stat().st_mtime for f in built)
-    return all(f.stat().st_mtime <= oldest for f in _inputs(d, training_path))
+    if not all(f.stat().st_mtime <= oldest for f in _inputs(d, training_path)):
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{d / DB_FILE}?mode=ro", uri=True)
+        try:
+            row = conn.execute("SELECT value FROM info "
+                               "WHERE key = 'schema_version'").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    return row is not None and row[0] == SCHEMA_VERSION
 
 
 def _search_entry(p, true_journal):
@@ -153,6 +168,27 @@ def _search_entry(p, true_journal):
         "journal": p.get("journal") or true_journal.get(p.get("doi", "")),
         "source": p.get("source", "medrxiv"),
     }
+
+
+def _build_trigram_index(conn):
+    """Index every three-character run of the search text, if SQLite can.
+
+    The paper search asks for papers containing every trigram of its words
+    and then checks the words themselves, so a rare word finds its few papers
+    without a scan. Nothing but row numbers is stored (no content, no
+    positions). Returns False when this SQLite lacks the trigram tokenizer;
+    the search then scans search_text instead.
+    """
+    try:
+        conn.execute(
+            "CREATE VIRTUAL TABLE search_tri USING fts5(search_text, "
+            "content='', detail='none', columnsize=0, tokenize='trigram')")
+    except sqlite3.OperationalError:
+        return False
+    conn.execute("INSERT INTO search_tri (rowid, search_text) "
+                 "SELECT pos + 1, search_text FROM search_text")
+    conn.execute("INSERT INTO search_tri (search_tri) VALUES ('optimize')")
+    return True
 
 
 def build(predictions_dir, training_path):
@@ -286,8 +322,11 @@ def build(predictions_dir, training_path):
         CREATE TABLE training (pos INTEGER PRIMARY KEY, doi TEXT, rec TEXT);
         CREATE TABLE true_journal (doi TEXT PRIMARY KEY, journal TEXT)
             WITHOUT ROWID;
-        CREATE TABLE search (pos INTEGER PRIMARY KEY, doi TEXT,
-            doi_lower TEXT, search_text TEXT, rec TEXT);
+        CREATE TABLE search (pos INTEGER PRIMARY KEY, doi TEXT, rec TEXT);
+        CREATE TABLE search_text (pos INTEGER PRIMARY KEY,
+            search_text TEXT);
+        CREATE TABLE search_doi_lower (pos INTEGER PRIMARY KEY,
+            doi_lower TEXT);
         CREATE TABLE nb_dois (i INTEGER PRIMARY KEY, doi TEXT);
         CREATE TABLE info (key TEXT PRIMARY KEY, value TEXT);
     """)
@@ -299,12 +338,21 @@ def build(predictions_dir, training_path):
                       for i, p in enumerate(training_papers)))
     conn.executemany("INSERT INTO true_journal VALUES (?, ?)",
                      true_journal.items())
+    # The text the paper search filters on sits in tables of its own, so a
+    # search that finds little scans tens of megabytes rather than every
+    # record.
     conn.executemany(
-        "INSERT INTO search VALUES (?, ?, ?, ?, ?)",
-        ((i, s["doi"], s["doi"].lower(), s["search_text"],
+        "INSERT INTO search VALUES (?, ?, ?)",
+        ((i, s["doi"],
           json.dumps({k: s[k] for k in ("doi", "title", "authors", "category",
                                         "date", "journal", "source")}))
          for i, s in enumerate(search)))
+    conn.executemany("INSERT INTO search_text VALUES (?, ?)",
+                     ((i, s["search_text"])
+                      for i, s in enumerate(search)))
+    conn.executemany("INSERT INTO search_doi_lower VALUES (?, ?)",
+                     ((i, s["doi"].lower()) for i, s in enumerate(search)))
+    has_trigram = _build_trigram_index(conn)
     conn.executemany("INSERT INTO nb_dois VALUES (?, ?)", enumerate(nb_dois))
     conn.executemany("INSERT INTO info VALUES (?, ?)", [
         ("index_categories", json.dumps(index_categories)),
@@ -312,6 +360,8 @@ def build(predictions_dir, training_path):
         ("n_training_papers", str(len(training_papers))),
         ("n_search", str(len(search))),
         ("dois_sha256", doi_fingerprint(paper_dois)),
+        ("search_trigram", "1" if has_trigram else "0"),
+        ("schema_version", SCHEMA_VERSION),
     ])
     conn.executescript("""
         CREATE INDEX papers_doi ON papers (doi);

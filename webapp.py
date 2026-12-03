@@ -147,6 +147,7 @@ def load_data(predictions_dir):
 
     info = dict(serving_db().execute("SELECT key, value FROM info"))
     DATA["index_categories"] = json.loads(info["index_categories"])
+    DATA["search_trigram"] = info.get("search_trigram") == "1"
 
     # Keyword matches map to matrix rows by FTS rowid only when abstracts.db
     # was written from the same paper list; otherwise they go through the DOI.
@@ -1230,17 +1231,30 @@ def api_search():
     is_doi = q.startswith("10.") or q_lower.startswith("doi:")
     limit = 10
 
+    hits = None
     if is_doi:
-        where, params = "instr(doi_lower, ?) > 0", [q_lower]
+        hits = ("SELECT pos FROM search_doi_lower "
+                "WHERE instr(doi_lower, ?) > 0 ORDER BY pos LIMIT ?")
+        params = [q_lower]
     elif len(q) >= 3:
         words = q_lower.split()
-        where = " AND ".join(["instr(search_text, ?) > 0"] * len(words))
-        params = words
-    else:
-        where = None
-    if where:
+        where = " AND ".join(["instr(t.search_text, ?) > 0"] * len(words))
+        trigrams = _trigram_query(words) if DATA["search_trigram"] else ""
+        if trigrams:
+            # Every trigram of every word must occur: a superset of the
+            # papers containing the words, which instr() then settles.
+            # Trigram row pos + 1 is search row pos.
+            hits = (f"SELECT t.pos FROM search_tri(?) AS tri "
+                    f"JOIN search_text t ON t.pos = tri.rowid - 1 "
+                    f"WHERE {where} ORDER BY tri.rowid LIMIT ?")
+            params = [trigrams] + words
+        else:
+            hits = (f"SELECT t.pos FROM search_text t WHERE {where} "
+                    f"ORDER BY t.pos LIMIT ?")
+            params = words
+    if hits:
         rows = serving_db().execute(
-            f"SELECT rec FROM search WHERE {where} ORDER BY pos LIMIT ?",
+            f"SELECT rec FROM search WHERE pos IN ({hits}) ORDER BY pos",
             params + [limit]).fetchall()
         for (rec,) in rows:
             p = json.loads(rec)
@@ -1255,6 +1269,15 @@ def api_search():
             })
 
     return jsonify({"journals": journals, "papers": papers})
+
+
+def _trigram_query(words):
+    """FTS5 query ANDing every trigram of the words of three or more
+    characters, or "" when no word is that long."""
+    trigrams = dict.fromkeys(
+        '"' + w[i:i + 3].replace('"', '""') + '"'
+        for w in words if len(w) >= 3 for i in range(len(w) - 2))
+    return " AND ".join(trigrams)
 
 
 @app.route("/api/journal/<path:name>")
