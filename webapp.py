@@ -1134,6 +1134,24 @@ def stats():
         "SELECT MIN(timestamp) FROM hits WHERE internal IS NOT NULL"
     ).fetchone()[0]
 
+    sponsor_period, sponsor_total, sponsor_since = conn.execute(
+        "SELECT COALESCE(SUM(timestamp >= ?), 0), COUNT(*), MIN(timestamp) "
+        "FROM clicks WHERE target = 'sponsor'",
+        (cutoff,),
+    ).fetchone()
+    # Views from before the first click would dilute the rate, so it only
+    # counts likely people from then on.
+    sponsor_people = 0
+    sponsor_rate_from = None
+    if sponsor_since and sponsor_since > cutoff:
+        sponsor_rate_from = sponsor_since[:10]
+    if sponsor_since:
+        sponsor_people = conn.execute(
+            f"SELECT COALESCE(SUM({LIKELY_PERSON}), 0) FROM hits "
+            "WHERE timestamp >= ?",
+            (max(cutoff, sponsor_since),),
+        ).fetchone()[0]
+
     pages = conn.execute(
         "SELECT path, COUNT(*) as count "
         "FROM hits WHERE timestamp >= ? "
@@ -1174,6 +1192,11 @@ def stats():
         total=total,
         people=people,
         classified_since=(classified_since or "")[:10],
+        sponsor_period=sponsor_period,
+        sponsor_total=sponsor_total,
+        sponsor_since=(sponsor_since or "")[:10],
+        sponsor_people=sponsor_people,
+        sponsor_rate_from=sponsor_rate_from,
         daily=daily,
         pages=pages,
         referrers=referrers,
