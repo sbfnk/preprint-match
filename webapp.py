@@ -12,6 +12,7 @@ Usage:
 
 import json
 import argparse
+import hashlib
 import os
 import re
 import sqlite3
@@ -28,7 +29,7 @@ import numpy as np
 import serving_data
 from serving_data import format_authors
 from flask import (Flask, render_template, jsonify, request, abort, Response,
-                   redirect, send_from_directory)
+                   g, redirect, send_from_directory)
 
 app = Flask(__name__)
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 3600  # cache static files 1 hour
@@ -170,6 +171,32 @@ def load_data(predictions_dir):
     print(f"Loaded {info['n_true_journal']} ground-truth labels, "
           f"{info['n_training_papers']} training-only papers")
     print(f"Search index: {info['n_search']} papers")
+    DATA["version"] = data_version(d)
+
+
+APP_DIR = Path(__file__).resolve().parent
+
+
+def data_version(d):
+    """Fingerprint of the served data and of the code that renders it.
+
+    Every refresh rebuilds the files in the predictions directory, which
+    changes their sizes and modification times, and a deploy with new
+    templates changes their contents, so the fingerprint changes whenever a
+    page could. Statting the data files is enough: hashing them would read
+    gigabytes at startup.
+    """
+    h = hashlib.sha256(SITE_URL.encode())
+    for f in sorted(d.iterdir()):
+        if f.is_file():
+            st = f.stat()
+            h.update(f"{f.name}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+    code = [APP_DIR / "webapp.py", APP_DIR / "serving_data.py",
+            *sorted((APP_DIR / "templates").iterdir())]
+    for f in code:
+        h.update(f.name.encode())
+        h.update(f.read_bytes())
+    return h.hexdigest()
 
 
 # ---------- Serving data (on-disk SQLite) ----------
@@ -670,6 +697,66 @@ def record_traffic(response):
 @app.after_request
 def tally_traffic(response):
     record_traffic(response)
+    return response
+
+
+# Pages that are the same for every visitor and change only when the data is
+# rebuilt, a deploy brings new code, or (with `days`) the date moves on.
+# /hit, /stats and the static files are left out: the first two vary per
+# request or per user, and static files carry their own ETags.
+CONDITIONAL_ENDPOINTS = {
+    "index", "about", "robots_txt", "sitemap_index", "sitemap_pages",
+    "sitemap_papers", "journal_view", "paper_view", "feed_view", "feed_rss",
+    "api_feed", "api_search", "api_journal",
+}
+
+
+def page_etag():
+    """ETag for the current request, or None when it gets no ETag."""
+    if (request.method not in ("GET", "HEAD")
+            or request.endpoint not in CONDITIONAL_ENDPOINTS):
+        return None
+    parts = [DATA["version"], request.url]
+    if "days" in request.args:
+        # Same clock as date_mask, so the tag turns over with the results.
+        parts.append(datetime.now().strftime("%Y-%m-%d"))
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:32]
+
+
+@app.before_request
+def answer_not_modified():
+    """Answer a matching If-None-Match with 304 before rendering anything.
+
+    The tag depends only on the data, the code and the URL, so a client
+    holding it would get the same page again; skipping the render also
+    spares the CPU.
+    """
+    g.etag = page_etag()
+    if g.etag and request.if_none_match.contains_weak(g.etag):
+        return Response(status=304)
+    return None
+
+
+# Flask runs after_request hooks in reverse order of registration, so this
+# one runs before tally_traffic, which then records the 304s it makes.
+@app.after_request
+def add_conditional_headers(response):
+    """Tag cacheable pages so clients can ask for them conditionally.
+
+    Matching tags were already answered in answer_not_modified, so this
+    does not call make_conditional, which would also add a Date header
+    that gunicorn then sends a second time. The tag is weak because Fly's
+    proxy may compress the body, and a compressed body is a different
+    representation for a strong tag.
+    """
+    etag = g.get("etag")
+    if etag and response.status_code in (200, 304):
+        response.set_etag(etag, weak=True)
+        # Safe to let browsers reuse for an hour: these pages are the same
+        # for everyone. An hour bounds how stale a page can look after a
+        # refresh, and the analytics beacon still runs on a cached page.
+        response.cache_control.public = True
+        response.cache_control.max_age = 3600
     return response
 
 
