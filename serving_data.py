@@ -16,8 +16,8 @@ reads on demand, so its heap holds only small per-paper arrays:
     ground-truth labels, the search index (with a trigram index over its
     text) and the neighbour DOIs.
   * ``serving_arrays.npz`` — small arrays the app keeps in memory: journal
-    means, percentile thresholds, paper dates and categories, and the rows
-    that share a DOI.
+    means, percentile thresholds, each journal's top-ranked papers, paper
+    dates and categories, and the rows that share a DOI.
   * ``nb_*.npy`` — neighbour evidence arrays, memory-mapped.
 
 Duplicate journal columns are merged here, before the matrix is transposed and
@@ -48,7 +48,9 @@ ARRAYS_FILE = "serving_arrays.npz"
 NB_FILES = ("nb_journal_idx.npy", "nb_train_idx.npy", "nb_sim.npy")
 # Raised whenever the built files change shape, so a copy built by older code
 # is rebuilt even when it is newer than its inputs.
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
+# Journal pages list at most this many papers (webapp.arg_top_k).
+TOP_RANKED = 200
 # Paper dates are kept as proleptic ordinals; a paper without a parseable
 # date gets this, which no date filter can pass.
 NO_DATE = -1
@@ -200,7 +202,7 @@ def build(predictions_dir, training_path):
         papers = json.load(f)
 
     # --- Probability matrix, merged then stored journal by journal ---
-    proba_mean = pct_levels = pct_thresholds = None
+    proba_mean = pct_levels = pct_thresholds = top_ranked = None
     proba_path = d / "proba_matrix.npz"
     if proba_path.exists():
         proba = np.load(proba_path)["proba"]
@@ -234,9 +236,17 @@ def build(predictions_dir, training_path):
         out = np.lib.format.open_memmap(
             tmp, mode="w+", dtype=proba.dtype,
             shape=(proba.shape[1], proba.shape[0]))
+        # An unfiltered journal page shows the head of the journal's full
+        # ranking, which is the same on every request: sorting it here saves
+        # a sort of every paper per page view. The sort is the one the app
+        # would run, so ties fall in the same order.
+        top_ranked = np.empty((proba.shape[1], TOP_RANKED), dtype=np.int32)
         step = 128
         for j in range(0, proba.shape[1], step):
-            out[j:j + step] = proba[:, j:j + step].T
+            block = np.ascontiguousarray(proba[:, j:j + step].T)
+            out[j:j + step] = block
+            for k, row in enumerate(block):
+                top_ranked[j + k] = np.argsort(row)[::-1][:TOP_RANKED]
         out.flush()
         del out
         os.replace(tmp, d / PROBA_FILE)
@@ -378,7 +388,7 @@ def build(predictions_dir, training_path):
              has_proba=np.array(proba_mean is not None),
              has_neighbours=np.array(has_nb),
              **({"proba_mean": proba_mean, "pct_levels": pct_levels,
-                 "pct_thresholds": pct_thresholds}
+                 "pct_thresholds": pct_thresholds, "top_ranked": top_ranked}
                 if proba_mean is not None else {}))
     os.replace(tmp_db, d / DB_FILE)
     os.replace(d / (ARRAYS_FILE[:-4] + ".tmp.npz"), d / ARRAYS_FILE)

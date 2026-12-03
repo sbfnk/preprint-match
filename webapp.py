@@ -101,9 +101,11 @@ def load_data(predictions_dir):
         DATA["proba_mean"] = arrays["proba_mean"]
         DATA["pct_levels"] = arrays["pct_levels"]
         DATA["pct_thresholds"] = arrays["pct_thresholds"]
+        DATA["top_ranked"] = arrays["top_ranked"]
     else:
         DATA["proba"] = DATA["proba_by_paper"] = DATA["proba_mean"] = None
         DATA["pct_levels"] = DATA["pct_thresholds"] = None
+        DATA["top_ranked"] = None
 
     # Neighbour evidence: for each paper's top journals, the training papers
     # from those journals that sit closest to it in the embedding space.
@@ -418,8 +420,11 @@ def get_journal_rankings(journal_name, days=None, top_k=20):
     if len(filtered_indices) == 0:
         return []
 
-    filtered_probs = col[filtered_indices]
-    ranked = np.argsort(filtered_probs)[::-1][:top_k]
+    if not days and top_k <= DATA["top_ranked"].shape[1]:
+        ranked = DATA["top_ranked"][j_idx][:top_k].astype(np.int64)
+    else:
+        filtered_probs = col[filtered_indices]
+        ranked = np.argsort(filtered_probs)[::-1][:top_k]
 
     baseline = float(DATA["proba_mean"][j_idx]) if DATA["proba_mean"] is not None else 0
 
@@ -859,7 +864,13 @@ def get_feed_rankings(journal_names, days=None, top_k=50, keywords=None,
     if len(filtered) == 0:
         return [], resolved
 
-    if has_journals:
+    if (has_journals and len(journal_indices) == 1 and not days
+            and not keywords and not categories
+            and top_k <= DATA["top_ranked"].shape[1]):
+        # Nothing filters the ranking and only the first top_k are shown.
+        ranked = DATA["top_ranked"][journal_indices[0]][:top_k].astype(
+            np.int64)
+    elif has_journals:
         filtered_probs = max_probs[filtered]
         ranked = np.argsort(filtered_probs)[::-1]
     else:
