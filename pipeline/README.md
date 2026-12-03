@@ -504,7 +504,7 @@ The web app exposes standard endpoints so search engines and AI assistants can i
 | `/robots.txt` | Allows crawling; disallows `/stats`, `/api/`, `/hit`; points to the sitemap. |
 | `/sitemap.xml` | Sitemap **index** — references the pages sitemap and the chunked paper sitemaps. |
 | `/sitemap-pages.xml` | Static pages + every journal page (`/journal/<name>`). |
-| `/sitemap-papers-<n>.xml` | Paper pages (`/paper/<doi>`), chunked at `SITEMAP_CHUNK` (40,000) URLs per file to stay under the 50k sitemap limit. |
+| `/sitemap-papers-<n>.xml` | Paper pages (`/paper/<doi>`), chunked at `SITEMAP_CHUNK` (40,000) URLs per file to stay under the 50k sitemap limit. The chunks are written into `serving.db` when it is built, with the site URL filled in when one is served. |
 
 Every page also carries, via `templates/base.html`:
 

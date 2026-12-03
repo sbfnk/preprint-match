@@ -616,8 +616,7 @@ def about():
 
 # ---------- SEO / crawler endpoints ----------
 
-# Max URLs per sitemap file (the spec caps at 50,000).
-SITEMAP_CHUNK = 40000
+SITEMAP_CHUNK = serving_data.SITEMAP_CHUNK
 
 
 @app.route("/favicon.ico")
@@ -644,10 +643,11 @@ def robots_txt():
     return Response("\n".join(lines), mimetype="text/plain")
 
 
-def _urlset(urls):
+def _urlset(entries):
+    """A urlset sitemap around already escaped <url> lines."""
     parts = ['<?xml version="1.0" encoding="UTF-8"?>',
              '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">']
-    parts += [f"<url><loc>{escape(u)}</loc></url>" for u in urls]
+    parts += entries
     parts.append("</urlset>")
     return Response("\n".join(parts), mimetype="application/xml")
 
@@ -672,7 +672,7 @@ def sitemap_pages():
     urls = [f"{SITE_URL}/", f"{SITE_URL}/about", f"{SITE_URL}/feed"]
     urls += [f"{SITE_URL}/journal/" + quote(j["name"], safe="")
              for j in DATA["active_journals"]]
-    return _urlset(urls)
+    return _urlset([f"<url><loc>{escape(u)}</loc></url>" for u in urls])
 
 
 @app.route("/sitemap-papers-<int:chunk>.xml")
@@ -681,12 +681,12 @@ def sitemap_papers(chunk):
     start = chunk * SITEMAP_CHUNK
     if chunk != 0 and start >= DATA["n_papers"]:
         abort(404)
-    rows = serving_db().execute(
-        "SELECT doi FROM papers WHERE idx >= ? AND idx < ? ORDER BY idx",
-        (start, start + SITEMAP_CHUNK)).fetchall()
-    urls = [f"{SITE_URL}/paper/" + quote(doi, safe="/")
-            for (doi,) in rows if doi]
-    return _urlset(urls)
+    row = serving_db().execute(
+        "SELECT body FROM sitemap WHERE chunk = ?", (chunk,)).fetchone()
+    if not row or not row[0]:
+        return _urlset([])
+    return _urlset([row[0].replace(serving_data.SITE_PLACEHOLDER,
+                                   escape(SITE_URL))])
 
 
 @app.route("/journal/<path:name>")

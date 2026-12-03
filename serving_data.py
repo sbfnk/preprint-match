@@ -14,7 +14,8 @@ reads on demand, so its heap holds only small per-paper arrays:
     the pages it reads as cache and drops them under memory pressure.
   * ``serving.db`` — SQLite with the paper records, training-only papers,
     ground-truth labels, the search index (with a trigram index over its
-    text) and the neighbour DOIs.
+    text), the neighbour DOIs and the paper sitemaps, stored with the site
+    URL left out so serving one does not quote and escape 40,000 DOIs.
   * ``serving_arrays.npz`` — small arrays the app keeps in memory: journal
     means, percentile thresholds, each journal's top-ranked papers, paper
     dates and categories, and the rows that share a DOI.
@@ -38,6 +39,8 @@ import sqlite3
 import sys
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
+from xml.sax.saxutils import escape
 
 import numpy as np
 
@@ -48,9 +51,14 @@ ARRAYS_FILE = "serving_arrays.npz"
 NB_FILES = ("nb_journal_idx.npy", "nb_train_idx.npy", "nb_sim.npy")
 # Raised whenever the built files change shape, so a copy built by older code
 # is rebuilt even when it is newer than its inputs.
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 # Journal pages list at most this many papers (webapp.arg_top_k).
 TOP_RANKED = 200
+# Max URLs per sitemap file (the spec caps at 50,000).
+SITEMAP_CHUNK = 40000
+# Stands for the site URL in stored sitemaps; quote() escapes braces, so no
+# DOI can produce it.
+SITE_PLACEHOLDER = "{site}"
 # Paper dates are kept as proleptic ordinals; a paper without a parseable
 # date gets this, which no date filter can pass.
 NO_DATE = -1
@@ -191,6 +199,21 @@ def _build_trigram_index(conn):
                  "SELECT pos + 1, search_text FROM search_text")
     conn.execute("INSERT INTO search_tri (search_tri) VALUES ('optimize')")
     return True
+
+
+def sitemap_bodies(dois):
+    """The <url> lines of each paper sitemap, the site URL left as a
+    placeholder.
+
+    escape() replaces character by character, so escaping the site URL
+    separately when the app serves a chunk gives the same bytes as escaping
+    the whole URL.
+    """
+    for start in range(0, max(len(dois), 1), SITEMAP_CHUNK):
+        yield start // SITEMAP_CHUNK, "\n".join(
+            f"<url><loc>{SITE_PLACEHOLDER}"
+            f"{escape('/paper/' + quote(doi, safe='/'))}</loc></url>"
+            for doi in dois[start:start + SITEMAP_CHUNK] if doi)
 
 
 def build(predictions_dir, training_path):
@@ -339,6 +362,7 @@ def build(predictions_dir, training_path):
             doi_lower TEXT);
         CREATE TABLE nb_dois (i INTEGER PRIMARY KEY, doi TEXT);
         CREATE TABLE info (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE sitemap (chunk INTEGER PRIMARY KEY, body TEXT);
     """)
     conn.executemany("INSERT INTO papers VALUES (?, ?, ?)",
                      ((i, p["doi"], json.dumps(p))
@@ -363,6 +387,8 @@ def build(predictions_dir, training_path):
     conn.executemany("INSERT INTO search_doi_lower VALUES (?, ?)",
                      ((i, s["doi"].lower()) for i, s in enumerate(search)))
     has_trigram = _build_trigram_index(conn)
+    conn.executemany("INSERT INTO sitemap VALUES (?, ?)",
+                     sitemap_bodies([p["doi"] for p in papers]))
     conn.executemany("INSERT INTO nb_dois VALUES (?, ?)", enumerate(nb_dois))
     conn.executemany("INSERT INTO info VALUES (?, ?)", [
         ("index_categories", json.dumps(index_categories)),
