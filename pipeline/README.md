@@ -529,6 +529,8 @@ A lightweight first-party counter records one row per page view in a SQLite `hit
 
 A `traffic` table counts every request that reaches the app through Fly's proxy, crawlers included (Fly's health checks reach the app directly and are left out), aggregated per day, page type (paper, journal, feed, rss, search/api, sitemap, static, home, about, other), client family (the main crawlers by name, then "other bot", then "script" for HTTP libraries, command-line tools and requests with no client name, then "browser") and status class (2xx, 304, 3xx, 4xx, 5xx), with the request count and the bytes of response body. The bytes are measured before Fly's proxy compresses the response, so they overstate billed egress, but they rank page types and clients correctly.
 
+A `networks` table keeps the same request and byte counts per day, client network and client family, where the network is the client's address cut to its /24 (IPv4) or /48 (IPv6). That names the provider without identifying a person, and shows whether a few networks send most of the requests, which a per-network rate limit would need. Rows older than 90 days are deleted when the app starts.
+
 - **Where it lives:** on the Fly volume at `/data/analytics.db` (env `ANALYTICS_DB`). This is the source of truth — the `analytics.db` in the repo root is a stale local throwaway and is gitignored.
 - **Write path:** the `/hit` beacon in `webapp.py` (fired by a `navigator.sendBeacon` in `base.html`).
 - **Dashboard:** `/stats` (auth-gated), with a `days` query parameter.
@@ -544,7 +546,7 @@ FLY_ACCESS_TOKEN=$(grep access_token ~/.fly/config.yml | awk '{print $2}') \
 
 ### Snapshot report
 
-`analytics_snapshot.py` turns the DB into a Markdown report (this-week-vs-last-week, daily/monthly trend, traffic-channel breakdown, top referrers and pages, regions and devices, and requests and bytes by page type and client over the last 7 days):
+`analytics_snapshot.py` turns the DB into a Markdown report (this-week-vs-last-week, daily/monthly trend, traffic-channel breakdown, top referrers and pages, regions and devices, and requests and bytes by page type and client, and how concentrated requests are by network, over the last 7 days):
 
 ```bash
 python3 analytics_snapshot.py --db /tmp/analytics_live.db   # analyse a local copy

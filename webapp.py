@@ -13,6 +13,7 @@ Usage:
 import json
 import argparse
 import hashlib
+import ipaddress
 import os
 import re
 import sqlite3
@@ -570,6 +571,23 @@ def init_analytics_db():
             PRIMARY KEY (day, page, client, status)
         )
     """)
+    # The same tally per client network, to see whether the traffic comes
+    # from a few networks or is spread thin, before choosing a rate limit.
+    # Addresses are cut to their network (/24 for IPv4, /48 for IPv6), which
+    # still names the provider but not the person, and rows are kept for
+    # 90 days.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS networks (
+            day TEXT NOT NULL,
+            network TEXT NOT NULL,
+            client TEXT NOT NULL,
+            requests INTEGER NOT NULL DEFAULT 0,
+            bytes INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (day, network, client)
+        )
+    """)
+    conn.execute("DELETE FROM networks WHERE day < ?",
+                 ((datetime.utcnow() - timedelta(days=90)).strftime("%Y-%m-%d"),))
     # Clicks on outbound links, kept apart from hits so they never count as
     # page views.
     conn.execute("""
@@ -673,6 +691,18 @@ PAGE_TYPES = {
 ON_FLY = bool(os.environ.get("FLY_APP_NAME"))
 
 
+def client_network(addr):
+    """The /24 (IPv4) or /48 (IPv6) network an address belongs to."""
+    try:
+        ip = ipaddress.ip_address((addr or "").strip())
+    except ValueError:
+        return "unknown"
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    prefix = 24 if ip.version == 4 else 48
+    return str(ipaddress.ip_network(f"{ip}/{prefix}", strict=False))
+
+
 def record_traffic(response):
     """Add one request and its body size to the day's traffic tally.
 
@@ -699,14 +729,24 @@ def record_traffic(response):
         client = client_family(request.headers.get("User-Agent", ""))
         # 304s get their own class: they show what conditional requests save.
         status = "304" if code == 304 else f"{code // 100}xx"
+        day = datetime.utcnow().strftime("%Y-%m-%d")
+        network = client_network(
+            request.headers.get("Fly-Client-IP") if ON_FLY
+            else request.remote_addr)
         conn = get_analytics_db()
         conn.execute(
             "INSERT INTO traffic (day, page, client, status, requests, bytes) "
             "VALUES (?, ?, ?, ?, 1, ?) "
             "ON CONFLICT(day, page, client, status) DO UPDATE SET "
             "requests = requests + 1, bytes = bytes + excluded.bytes",
-            (datetime.utcnow().strftime("%Y-%m-%d"), page, client, status,
-             size),
+            (day, page, client, status, size),
+        )
+        conn.execute(
+            "INSERT INTO networks (day, network, client, requests, bytes) "
+            "VALUES (?, ?, ?, 1, ?) "
+            "ON CONFLICT(day, network, client) DO UPDATE SET "
+            "requests = requests + 1, bytes = bytes + excluded.bytes",
+            (day, network, client, size),
         )
         conn.commit()
     except Exception:
