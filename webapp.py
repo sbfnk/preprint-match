@@ -1325,6 +1325,11 @@ LIKELY_PERSON = (
 )
 
 
+# The deploy that added the sponsor-click beacon; the clicks table records no
+# start of its own, and the rate needs one.
+SPONSOR_CLICKS_FROM = "2026-12-02 22:45:00"
+
+
 @app.route("/stats")
 @require_stats_auth
 def stats():
@@ -1348,6 +1353,22 @@ def stats():
     people = sum(row["people"] for row in daily)
     classified_since = conn.execute(
         "SELECT MIN(timestamp) FROM hits WHERE internal IS NOT NULL"
+    ).fetchone()[0]
+
+    # Views from before the sponsor link was tracked would dilute the rate, so
+    # both clicks and views count from SPONSOR_CLICKS_FROM on.
+    rate_from = max(cutoff, SPONSOR_CLICKS_FROM)
+    sponsor_period, sponsor_total = conn.execute(
+        "SELECT COALESCE(SUM(timestamp >= ?), 0), COUNT(*) "
+        "FROM clicks WHERE target = 'sponsor' AND timestamp >= ?",
+        (rate_from, SPONSOR_CLICKS_FROM),
+    ).fetchone()
+    sponsor_since = SPONSOR_CLICKS_FROM[:10]
+    sponsor_rate_from = sponsor_since if SPONSOR_CLICKS_FROM > cutoff else None
+    sponsor_people = conn.execute(
+        f"SELECT COALESCE(SUM({LIKELY_PERSON}), 0) FROM hits "
+        "WHERE timestamp >= ?",
+        (rate_from,),
     ).fetchone()[0]
 
     pages = conn.execute(
@@ -1390,6 +1411,11 @@ def stats():
         total=total,
         people=people,
         classified_since=(classified_since or "")[:10],
+        sponsor_period=sponsor_period,
+        sponsor_total=sponsor_total,
+        sponsor_since=sponsor_since,
+        sponsor_people=sponsor_people,
+        sponsor_rate_from=sponsor_rate_from,
         daily=daily,
         pages=pages,
         referrers=referrers,

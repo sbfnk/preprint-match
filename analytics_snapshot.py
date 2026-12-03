@@ -186,11 +186,20 @@ def report(db_path):
     # Databases from before click tracking have no clicks table.
     if q(conn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='clicks'"):
         since7 = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
-        clicks7, clicks_all = q(conn,
-            "SELECT SUM(timestamp >= ?), COUNT(*) FROM clicks WHERE target = 'sponsor'",
-            (since7,))[0]
-        p(f"- Sponsor-link clicks: **{clicks7 or 0}** in the last 7 days, "
-          f"{clicks_all} since tracking began")
+        since14 = (now - timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
+        clicks7, clicks14, clicks_all, first_click = q(conn,
+            "SELECT COALESCE(SUM(timestamp >= ?), 0), "
+            "COALESCE(SUM(timestamp >= ? AND timestamp < ?), 0), "
+            "COUNT(*), MIN(timestamp) FROM clicks WHERE target = 'sponsor'",
+            (since7, since14, since7))[0]
+        if first_click:
+            p(f"- Sponsor-link clicks: **{clicks7:,}** in the last 7 days, "
+              f"{clicks14:,} in the 7 before, {clicks_all:,} since the first "
+              f"on {first_click[:10]}")
+        else:
+            p("- Sponsor-link clicks: none recorded yet")
+    else:
+        p("- Sponsor-link clicks: this database predates click tracking")
     p("")
 
     # --- Daily trend, last 14 days ---
