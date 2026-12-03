@@ -625,6 +625,15 @@ NAMED_CLIENTS = [
 ]
 
 
+# HTTP libraries and command-line tools: scrapers that name no crawler still
+# tend to keep their library's User-Agent, and none of these is a browser.
+SCRIPT_CLIENTS = (
+    "curl/", "wget/", "python-requests", "python-urllib", "python-httpx",
+    "aiohttp", "go-http-client", "java/", "okhttp", "apache-httpclient",
+    "node-fetch", "axios/", "undici", "libwww-perl", "scrapy", "headlesschrome",
+)
+
+
 @lru_cache(maxsize=1024)
 def client_family(ua_string):
     """Name the crawler behind a User-Agent, or call it a browser.
@@ -638,6 +647,8 @@ def client_family(ua_string):
     # Browsers always send a User-Agent; an empty one is a script.
     if not ua or "bot" in ua or "crawl" in ua or "spider" in ua:
         return "other bot"
+    if any(lib in ua for lib in SCRIPT_CLIENTS):
+        return "script"
     return "browser"
 
 
@@ -659,6 +670,9 @@ PAGE_TYPES = {
 }
 
 
+ON_FLY = bool(os.environ.get("FLY_APP_NAME"))
+
+
 def record_traffic(response):
     """Add one request and its body size to the day's traffic tally.
 
@@ -666,6 +680,11 @@ def record_traffic(response):
     after that, so this overstates the bytes billed as egress, but it ranks
     page types and clients the same way.
     """
+    # On Fly, every request through the proxy carries Fly-Client-IP; Fly's
+    # own health checks reach the port directly and are never billed, so
+    # they would only inflate the home page in the tally.
+    if ON_FLY and "Fly-Client-IP" not in request.headers:
+        return
     try:
         code = response.status_code
         if request.method == "HEAD" or code in (204, 304):
