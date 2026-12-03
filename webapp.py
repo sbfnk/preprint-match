@@ -636,7 +636,7 @@ SCRIPT_CLIENTS = (
 
 @lru_cache(maxsize=1024)
 def client_family(ua_string):
-    """Name the crawler behind a User-Agent, or call it a browser.
+    """Name the crawler behind a User-Agent, or call it a script or a browser.
 
     Cached because a crawl sends the same few User-Agents thousands of times.
     """
@@ -644,10 +644,10 @@ def client_family(ua_string):
     for name, needle in NAMED_CLIENTS:
         if needle in ua:
             return name
-    # Browsers always send a User-Agent; an empty one is a script.
-    if not ua or "bot" in ua or "crawl" in ua or "spider" in ua:
+    if "bot" in ua or "crawl" in ua or "spider" in ua:
         return "other bot"
-    if any(lib in ua for lib in SCRIPT_CLIENTS):
+    # Browsers always send a User-Agent, so an empty one is a script too.
+    if not ua or any(lib in ua for lib in SCRIPT_CLIENTS):
         return "script"
     return "browser"
 
