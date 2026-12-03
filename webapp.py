@@ -557,8 +557,6 @@ def init_analytics_db():
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_hits ON agents(hits DESC)")
-    # Clicks on outbound links, kept apart from hits so they never count as
-    # page views.
     # Requests and response bytes per day, page type, client family and
     # status class, to see which pages and which crawlers drive egress.
     conn.execute("""
@@ -572,6 +570,8 @@ def init_analytics_db():
             PRIMARY KEY (day, page, client, status)
         )
     """)
+    # Clicks on outbound links, kept apart from hits so they never count as
+    # page views.
     conn.execute("""
         CREATE TABLE IF NOT EXISTS clicks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
