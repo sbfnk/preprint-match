@@ -2,7 +2,9 @@
 """Weekly visitor-stats snapshot for preprints.epiforecasts.io.
 
 Reads the analytics `hits` table and emits a Markdown report: this-week-vs-last-week,
-recent trend, traffic-channel breakdown, top referrers and pages, regions and devices.
+recent trend, traffic-channel breakdown, top referrers and pages, regions and devices,
+and, from the `traffic` table, which page types and clients account for the
+requests and response bytes.
 
 Usage:
     # Analyse a local copy of the DB
@@ -278,8 +280,59 @@ def report(db_path):
     p("Devices: " + ", ".join(f"{d} {100 * c / dtot:.0f}%" for d, c in devices))
     p("")
 
+    traffic_section(conn, now, p)
+
     conn.close()
     return "\n".join(out)
+
+
+def traffic_section(conn, now, p):
+    """Requests and response bytes by page type and by client, last 7 days.
+
+    Bytes are uncompressed body sizes, as the app returns them, so they run
+    higher than the egress Fly bills after compressing; the ranking holds.
+    """
+    p("## Traffic by page type and client (last 7 days)")
+    p("")
+    # Databases from before the server-side tally have no traffic table.
+    if not q(conn, "SELECT 1 FROM sqlite_master "
+                   "WHERE type='table' AND name='traffic'"):
+        p("This database has no `traffic` table: it predates the "
+          "server-side tally.")
+        p("")
+        return
+    # The tally is kept per day, so "7 days" is today and the six before.
+    since = (now - timedelta(days=6)).strftime("%Y-%m-%d")
+    total_req, total_bytes = q(conn,
+        "SELECT COALESCE(SUM(requests), 0), COALESCE(SUM(bytes), 0) "
+        "FROM traffic WHERE day >= ?", (since,))[0]
+    if not total_req:
+        p("No requests tallied in the last 7 days.")
+        p("")
+        return
+    not_modified = q(conn,
+        "SELECT COALESCE(SUM(requests), 0) FROM traffic "
+        "WHERE day >= ? AND status = '304'", (since,))[0][0]
+    p(f"- **{total_req:,}** requests, **{total_bytes / 1e6:,.1f} MB** of "
+      f"uncompressed response bodies (billed egress is lower, after "
+      f"compression)")
+    p(f"- Answered 304 Not Modified: {not_modified:,} "
+      f"({100 * not_modified / total_req:.0f}% of requests)")
+    p("")
+    for column, title in (("page", "Page type"), ("client", "Client")):
+        rows = q(conn,
+            f"SELECT {column}, SUM(requests) r, SUM(bytes) b FROM traffic "
+            f"WHERE day >= ? GROUP BY {column}", (since,))
+        for order, label in ((2, "bytes"), (1, "requests")):
+            p(f"**{title} by {label}**")
+            p("")
+            p(f"| {title} | MB | Share of bytes | Requests | Share of requests |")
+            p("|---|---:|---:|---:|---:|")
+            for row in sorted(rows, key=lambda x: -x[order])[:12]:
+                name, r, b = row
+                p(f"| {name} | {b / 1e6:,.1f} | {100 * b / (total_bytes or 1):.0f}% "
+                  f"| {r:,} | {100 * r / total_req:.0f}% |")
+            p("")
 
 
 def agents_report(db):

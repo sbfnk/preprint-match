@@ -12,13 +12,14 @@ Usage:
 
 import json
 import argparse
+import hashlib
 import os
 import re
 import sqlite3
 import sys
 import threading
 from datetime import datetime, timedelta
-from functools import wraps
+from functools import lru_cache, wraps
 from pathlib import Path
 from urllib.parse import quote
 from xml.sax.saxutils import escape
@@ -28,7 +29,7 @@ import numpy as np
 import serving_data
 from serving_data import format_authors
 from flask import (Flask, render_template, jsonify, request, abort, Response,
-                   redirect, send_from_directory)
+                   g, redirect, send_from_directory)
 
 app = Flask(__name__)
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 3600  # cache static files 1 hour
@@ -170,6 +171,32 @@ def load_data(predictions_dir):
     print(f"Loaded {info['n_true_journal']} ground-truth labels, "
           f"{info['n_training_papers']} training-only papers")
     print(f"Search index: {info['n_search']} papers")
+    DATA["version"] = data_version(d)
+
+
+APP_DIR = Path(__file__).resolve().parent
+
+
+def data_version(d):
+    """Fingerprint of the served data and of the code that renders it.
+
+    Every refresh rebuilds the files in the predictions directory, which
+    changes their sizes and modification times, and a deploy with new
+    templates changes their contents, so the fingerprint changes whenever a
+    page could. Statting the data files is enough: hashing them would read
+    gigabytes at startup.
+    """
+    h = hashlib.sha256(SITE_URL.encode())
+    for f in sorted(d.iterdir()):
+        if f.is_file():
+            st = f.stat()
+            h.update(f"{f.name}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+    code = [APP_DIR / "webapp.py", APP_DIR / "serving_data.py",
+            *sorted((APP_DIR / "templates").iterdir())]
+    for f in code:
+        h.update(f.name.encode())
+        h.update(f.read_bytes())
+    return h.hexdigest()
 
 
 # ---------- Serving data (on-disk SQLite) ----------
@@ -484,6 +511,10 @@ def get_analytics_db():
     if not hasattr(t, "_analytics_db"):
         conn = sqlite3.connect(ANALYTICS_DB, timeout=10)
         conn.execute("PRAGMA journal_mode=WAL")
+        # The traffic tally commits on every request. In WAL mode NORMAL
+        # skips the fsync per commit and still cannot corrupt the database;
+        # a power cut loses at most the last few counts.
+        conn.execute("PRAGMA synchronous=NORMAL")
         t._analytics_db = conn
     return t._analytics_db
 
@@ -526,6 +557,19 @@ def init_analytics_db():
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_hits ON agents(hits DESC)")
+    # Requests and response bytes per day, page type, client family and
+    # status class, to see which pages and which crawlers drive egress.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS traffic (
+            day TEXT NOT NULL,
+            page TEXT NOT NULL,
+            client TEXT NOT NULL,
+            status TEXT NOT NULL,
+            requests INTEGER NOT NULL DEFAULT 0,
+            bytes INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (day, page, client, status)
+        )
+    """)
     # Clicks on outbound links, kept apart from hits so they never count as
     # page views.
     conn.execute("""
@@ -561,6 +605,178 @@ def parse_ua(ua_string):
     else:
         browser = "Other"
     return device, browser
+
+
+# Crawlers named in the traffic tally, matched case-insensitively as
+# substrings of the User-Agent; first match wins, so ChatGPT-User and
+# OAI-SearchBot come before anything more general.
+NAMED_CLIENTS = [
+    ("Googlebot", "googlebot"), ("Bingbot", "bingbot"),
+    ("GPTBot", "gptbot"), ("OAI-SearchBot", "oai-searchbot"),
+    ("ChatGPT-User", "chatgpt-user"), ("ClaudeBot", "claudebot"),
+    ("PerplexityBot", "perplexitybot"), ("CCBot", "ccbot"),
+    ("Bytespider", "bytespider"), ("meta-externalagent", "meta-externalagent"),
+    ("Amazonbot", "amazonbot"), ("Applebot", "applebot"),
+    ("Baiduspider", "baiduspider"), ("Sogou", "sogou"),
+    ("YandexBot", "yandexbot"), ("AhrefsBot", "ahrefsbot"),
+    ("SemrushBot", "semrushbot"), ("DotBot", "dotbot"),
+    ("MJ12bot", "mj12bot"), ("PetalBot", "petalbot"),
+    ("DataForSeoBot", "dataforseobot"), ("TurnitinBot", "turnitinbot"),
+]
+
+
+# HTTP libraries and command-line tools: scrapers that name no crawler still
+# tend to keep their library's User-Agent, and none of these is a browser.
+SCRIPT_CLIENTS = (
+    "curl/", "wget/", "python-requests", "python-urllib", "python-httpx",
+    "aiohttp", "go-http-client", "java/", "okhttp", "apache-httpclient",
+    "node-fetch", "axios/", "undici", "libwww-perl", "scrapy", "headlesschrome",
+)
+
+
+@lru_cache(maxsize=1024)
+def client_family(ua_string):
+    """Name the crawler behind a User-Agent, or call it a script or a browser.
+
+    Cached because a crawl sends the same few User-Agents thousands of times.
+    """
+    ua = ua_string.lower()
+    for name, needle in NAMED_CLIENTS:
+        if needle in ua:
+            return name
+    if "bot" in ua or "crawl" in ua or "spider" in ua:
+        return "other bot"
+    # Browsers always send a User-Agent, so an empty one is a script too.
+    if not ua or any(lib in ua for lib in SCRIPT_CLIENTS):
+        return "script"
+    return "browser"
+
+
+PAGE_TYPES = {
+    "paper_view": "paper",
+    "journal_view": "journal",
+    "feed_view": "feed",
+    "feed_rss": "rss",
+    "api_feed": "search/api",
+    "api_search": "search/api",
+    "api_journal": "search/api",
+    "sitemap_index": "sitemap",
+    "sitemap_pages": "sitemap",
+    "sitemap_papers": "sitemap",
+    "static": "static",
+    "favicon": "static",
+    "index": "home",
+    "about": "about",
+}
+
+
+ON_FLY = bool(os.environ.get("FLY_APP_NAME"))
+
+
+def record_traffic(response):
+    """Add one request and its body size to the day's traffic tally.
+
+    The size is the body as the app returns it. Fly's proxy compresses
+    after that, so this overstates the bytes billed as egress, but it ranks
+    page types and clients the same way.
+    """
+    # On Fly, every request through the proxy carries Fly-Client-IP; Fly's
+    # own health checks reach the port directly and are never billed, so
+    # they would only inflate the home page in the tally.
+    if ON_FLY and "Fly-Client-IP" not in request.headers:
+        return
+    try:
+        code = response.status_code
+        if request.method == "HEAD" or code in (204, 304):
+            size = 0
+        elif response.content_length is not None:
+            size = response.content_length
+        elif not (response.direct_passthrough or response.is_streamed):
+            size = len(response.get_data())
+        else:
+            size = 0
+        page = PAGE_TYPES.get(request.endpoint, "other")
+        client = client_family(request.headers.get("User-Agent", ""))
+        # 304s get their own class: they show what conditional requests save.
+        status = "304" if code == 304 else f"{code // 100}xx"
+        conn = get_analytics_db()
+        conn.execute(
+            "INSERT INTO traffic (day, page, client, status, requests, bytes) "
+            "VALUES (?, ?, ?, ?, 1, ?) "
+            "ON CONFLICT(day, page, client, status) DO UPDATE SET "
+            "requests = requests + 1, bytes = bytes + excluded.bytes",
+            (datetime.utcnow().strftime("%Y-%m-%d"), page, client, status,
+             size),
+        )
+        conn.commit()
+    except Exception:
+        pass
+
+
+@app.after_request
+def tally_traffic(response):
+    record_traffic(response)
+    return response
+
+
+# Pages that are the same for every visitor and change only when the data is
+# rebuilt, a deploy brings new code, or (with `days`) the date moves on.
+# /hit, /stats and the static files are left out: the first two vary per
+# request or per user, and static files carry their own ETags.
+CONDITIONAL_ENDPOINTS = {
+    "index", "about", "robots_txt", "sitemap_index", "sitemap_pages",
+    "sitemap_papers", "journal_view", "paper_view", "feed_view", "feed_rss",
+    "api_feed", "api_search", "api_journal",
+}
+
+
+def page_etag():
+    """ETag for the current request, or None when it gets no ETag."""
+    if (request.method not in ("GET", "HEAD")
+            or request.endpoint not in CONDITIONAL_ENDPOINTS):
+        return None
+    parts = [DATA["version"], request.url]
+    if "days" in request.args:
+        # Same clock as date_mask, so the tag turns over with the results.
+        parts.append(datetime.now().strftime("%Y-%m-%d"))
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:32]
+
+
+@app.before_request
+def answer_not_modified():
+    """Answer a matching If-None-Match with 304 before rendering anything.
+
+    The tag depends only on the data, the code and the URL, so a client
+    holding it would get the same page again; skipping the render also
+    spares the CPU.
+    """
+    g.etag = page_etag()
+    if g.etag and request.if_none_match.contains_weak(g.etag):
+        return Response(status=304)
+    return None
+
+
+# Flask runs after_request hooks in reverse order of registration, so this
+# one runs before tally_traffic, which then records the 304s it makes.
+@app.after_request
+def add_conditional_headers(response):
+    """Tag cacheable pages so clients can ask for them conditionally.
+
+    Matching tags were already answered in answer_not_modified, so this
+    does not call make_conditional, which would also add a Date header
+    that gunicorn then sends a second time. The tag is weak because Fly's
+    proxy may compress the body, and a compressed body is a different
+    representation for a strong tag.
+    """
+    etag = g.get("etag")
+    if etag and response.status_code in (200, 304):
+        response.set_etag(etag, weak=True)
+        # Safe to let browsers reuse for an hour: these pages are the same
+        # for everyone. An hour bounds how stale a page can look after a
+        # refresh, and the analytics beacon still runs on a cached page.
+        response.cache_control.public = True
+        response.cache_control.max_age = 3600
+    return response
 
 
 def require_stats_auth(f):
