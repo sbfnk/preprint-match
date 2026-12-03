@@ -1197,7 +1197,7 @@ def stats():
         classified_since=(classified_since or "")[:10],
         sponsor_period=sponsor_period,
         sponsor_total=sponsor_total,
-        sponsor_since=(sponsor_since or "")[:10],
+        sponsor_since=sponsor_since,
         sponsor_people=sponsor_people,
         sponsor_rate_from=sponsor_rate_from,
         daily=daily,
