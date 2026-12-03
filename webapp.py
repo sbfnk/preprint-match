@@ -890,6 +890,11 @@ def robots_txt():
         "Disallow: /api/",
         "Disallow: /hit",
         "",
+        # Turnitin's index feeds plagiarism checks, and the abstracts copied
+        # here would match manuscripts against their authors' own preprints.
+        "User-agent: TurnitinBot",
+        "Disallow: /",
+        "",
         f"Sitemap: {SITE_URL}/sitemap.xml",
         "",
     ]
