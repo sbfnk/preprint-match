@@ -15,7 +15,8 @@ reads on demand, so its heap holds only small per-paper arrays:
   * ``serving.db`` — SQLite with the paper records, training-only papers,
     ground-truth labels, the search index and the neighbour DOIs.
   * ``serving_arrays.npz`` — small arrays the app keeps in memory: journal
-    means, percentile thresholds, paper dates and categories.
+    means, percentile thresholds, paper dates and categories, and the rows
+    that share a DOI.
   * ``nb_*.npy`` — neighbour evidence arrays, memory-mapped.
 
 Duplicate journal columns are merged here, before the matrix is transposed and
@@ -28,6 +29,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import html
 import json
 import os
@@ -61,6 +63,30 @@ def format_authors(authors):
             for a in authors if isinstance(a, dict)
         )
     return authors or ""
+
+
+def doi_fingerprint(dois):
+    """Hash of a DOI list, order included.
+
+    precompute.py stores it in abstracts.db and this build in serving.db; when
+    the two agree, full-text search row i + 1 is matrix row i.
+    """
+    return hashlib.sha256(json.dumps(list(dois)).encode()).hexdigest()
+
+
+def duplicate_doi_rows(dois):
+    """Matrix rows whose DOI appears more than once, with a group per DOI.
+
+    Returns (rows, groups), rows ascending; rows sharing a DOI share a group.
+    """
+    first = {}
+    groups = {}
+    for i, doi in enumerate(dois):
+        groups.setdefault(first.setdefault(doi, i), []).append(i)
+    pairs = sorted((i, g) for g, members in groups.items()
+                   if len(members) > 1 for i in members)
+    return (np.array([i for i, _ in pairs], dtype=np.int32),
+            np.array([g for _, g in pairs], dtype=np.int32))
 
 
 def load_journals(d):
@@ -195,6 +221,8 @@ def build(predictions_dir, training_path):
     categories = np.array([cat_code[p.get("category", "").lower()]
                            for p in papers], dtype=np.int32)
     index_categories = sorted({p.get("category", "") for p in papers} - {""})
+    paper_dois = [p.get("doi", "") for p in papers]
+    dup_rows, dup_groups = duplicate_doi_rows(paper_dois)
 
     # --- Neighbour evidence ---
     nb_path = d / "neighbours.npz"
@@ -283,6 +311,7 @@ def build(predictions_dir, training_path):
         ("n_true_journal", str(len(true_journal))),
         ("n_training_papers", str(len(training_papers))),
         ("n_search", str(len(search))),
+        ("dois_sha256", doi_fingerprint(paper_dois)),
     ])
     conn.executescript("""
         CREATE INDEX papers_doi ON papers (doi);
@@ -294,6 +323,7 @@ def build(predictions_dir, training_path):
 
     np.savez(d / (ARRAYS_FILE[:-4] + ".tmp.npz"),
              dates=dates, categories=categories,
+             dup_rows=dup_rows, dup_groups=dup_groups,
              category_names=np.array(cat_names, dtype=str),
              has_proba=np.array(proba_mean is not None),
              has_neighbours=np.array(has_nb),

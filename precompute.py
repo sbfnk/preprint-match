@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from extract_labeled_data import fetch_preprints
+from serving_data import doi_fingerprint
 
 
 def _authors_to_str(authors):
@@ -75,7 +76,8 @@ def build_web_artifacts(output_dir):
       * ``percentile_grid.npz`` — per-journal quantile thresholds, so the web
         app can rank a probability without holding a sorted copy of the matrix
       * ``abstracts.db`` — SQLite FTS5 index over title/abstract/authors,
-        keyed by DOI, so abstracts live on disk instead of the Python heap
+        keyed by DOI, so abstracts live on disk instead of the Python heap;
+        FTS row i + 1 is paper i, with a fingerprint of the DOI list
       * ``papers_slim.json`` — papers list with the ``abstract`` field dropped
 
     Safe to run standalone on an existing predictions dir (no GPU/fetch).
@@ -118,8 +120,10 @@ def build_web_artifacts(output_dir):
     if db_path.exists():
         db_path.unlink()
     conn = sqlite3.connect(db_path)
-    # FTS5 table for keyword search (doi UNINDEXED is fine here — we read doi
-    # from MATCH results, never filter by it).
+    # FTS5 table for keyword search. Row i + 1 holds papers[i], the same order
+    # as papers_slim.json and so as the matrix rows, which lets the web app
+    # turn a match into a matrix row from the rowid alone instead of reading
+    # each match's DOI out of the content table, abstract and all.
     conn.execute(
         "CREATE VIRTUAL TABLE papers_fts USING fts5("
         "doi UNINDEXED, title, abstract, authors)")
@@ -131,11 +135,17 @@ def build_web_artifacts(output_dir):
              _authors_to_str(p.get("authors", "")))
             for p in papers]
     conn.executemany(
-        "INSERT INTO papers_fts (doi, title, abstract, authors) "
-        "VALUES (?, ?, ?, ?)", rows)
+        "INSERT INTO papers_fts (rowid, doi, title, abstract, authors) "
+        "VALUES (?, ?, ?, ?, ?)",
+        ((i + 1,) + r for i, r in enumerate(rows)))
     conn.executemany(
         "INSERT OR IGNORE INTO abstracts (doi, abstract) VALUES (?, ?)",
         [(r[0], r[2]) for r in rows])
+    # The web app trusts the rowid order only when this matches the DOI list
+    # its serving data was built from.
+    conn.execute("CREATE TABLE info (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("INSERT INTO info VALUES ('dois_sha256', ?)",
+                 (doi_fingerprint(r[0] for r in rows),))
     conn.commit()
     conn.close()
     print(f"  Wrote {db_path.name} ({len(papers)} papers, FTS5 + doi index)",
