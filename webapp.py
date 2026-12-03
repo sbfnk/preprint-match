@@ -165,11 +165,8 @@ def load_data(predictions_dir):
         conn.close()
         DATA["fts_rowid_is_row"] = (row is not None
                                     and row[0] == info["dois_sha256"])
-        if "dup_rows" in arrays.files:
-            DATA["dup_rows"] = arrays["dup_rows"]
-            DATA["dup_groups"] = arrays["dup_groups"]
-        else:
-            DATA["fts_rowid_is_row"] = False
+        DATA["dup_rows"] = arrays["dup_rows"]
+        DATA["dup_groups"] = arrays["dup_groups"]
     print(f"Loaded {info['n_true_journal']} ground-truth labels, "
           f"{info['n_training_papers']} training-only papers")
     print(f"Search index: {info['n_search']} papers")
