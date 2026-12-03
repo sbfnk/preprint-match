@@ -527,7 +527,7 @@ Crawling is much faster once the sitemap is submitted:
 
 A lightweight first-party counter records one row per page view in a SQLite `hits` table (path, referrer, Fly region, device, browser, timestamp). Bots are filtered by user-agent; no personal data is stored.
 
-A `traffic` table counts every request the app serves, crawlers included, aggregated per day, page type (paper, journal, feed, rss, search/api, sitemap, static, home, about, other), client family (the main crawlers by name, then "other bot", then "browser") and status class (2xx, 304, 3xx, 4xx, 5xx), with the request count and the bytes of response body. The bytes are measured before Fly's proxy compresses the response, so they overstate billed egress, but they rank page types and clients correctly.
+A `traffic` table counts every request that reaches the app through Fly's proxy, crawlers included (Fly's health checks reach the app directly and are left out), aggregated per day, page type (paper, journal, feed, rss, search/api, sitemap, static, home, about, other), client family (the main crawlers by name, then "other bot", then "script" for HTTP libraries, command-line tools and requests with no client name, then "browser") and status class (2xx, 304, 3xx, 4xx, 5xx), with the request count and the bytes of response body. The bytes are measured before Fly's proxy compresses the response, so they overstate billed egress, but they rank page types and clients correctly.
 
 - **Where it lives:** on the Fly volume at `/data/analytics.db` (env `ANALYTICS_DB`). This is the source of truth — the `analytics.db` in the repo root is a stale local throwaway and is gitignored.
 - **Write path:** the `/hit` beacon in `webapp.py` (fired by a `navigator.sendBeacon` in `base.html`).
