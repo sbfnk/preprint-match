@@ -837,14 +837,19 @@ def get_feed_rankings(journal_names, days=None, top_k=50, keywords=None,
         # One journal at a time, so memory stays at one row however many
         # journals the query names (repeats included). A later journal takes
         # a paper only when strictly higher, so ties go to the first, as
-        # argmax would.
-        max_probs = np.array(DATA["proba"][journal_indices[0]])
-        best_journal_local = np.zeros(max_probs.shape[0], dtype=np.int64)
+        # argmax would. The comparisons run in float32, which numpy does far
+        # faster than float16 and which holds every float16 value exactly;
+        # the result goes back to float16 so the ranking sorts the same values.
+        first = DATA["proba"][journal_indices[0]]
+        max32 = first.astype(np.float32)
+        best_journal_local = np.zeros(max32.shape[0], dtype=np.int64)
+        row32 = np.empty_like(max32)
         for k, j in enumerate(journal_indices[1:], start=1):
-            row = DATA["proba"][j]
-            higher = row > max_probs
-            max_probs[higher] = row[higher]
+            np.copyto(row32, DATA["proba"][j])
+            higher = row32 > max32
+            np.copyto(max32, row32, where=higher)
             best_journal_local[higher] = k
+        max_probs = max32.astype(first.dtype)
     elif not categories and not keywords:
         # Need at least journals, categories, or keywords
         return [], resolved
