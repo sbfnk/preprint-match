@@ -895,6 +895,19 @@ def robots_txt():
         "User-agent: TurnitinBot",
         "Disallow: /",
         "",
+        # These crawl the most pages and send almost no readers, while the
+        # site runs on a fixed bandwidth allowance. Semrush and Majestic
+        # gather backlink data for SEO tools; Baidu sends a few readers a day
+        # for about a quarter of all requests.
+        "User-agent: Baiduspider",
+        "Disallow: /",
+        "",
+        "User-agent: SemrushBot",
+        "Disallow: /",
+        "",
+        "User-agent: MJ12bot",
+        "Disallow: /",
+        "",
         f"Sitemap: {SITE_URL}/sitemap.xml",
         "",
     ]
