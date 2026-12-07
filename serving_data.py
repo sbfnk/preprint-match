@@ -35,6 +35,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import sqlite3
 import sys
 from datetime import datetime
@@ -110,6 +111,18 @@ def load_journals(d):
     for j in journals:
         j["name"] = html.unescape(j["name"])
     return journals
+
+
+def journal_key(name):
+    """Unescaped letters and digits of a journal name.
+
+    The model's class names are unescaped and spelt one way per journal
+    (prepare_v6_dataset.py), while the labelled data can spell the same
+    journal with HTML entities, other punctuation or other capitals.
+    """
+    while html.unescape(name) != name:
+        name = html.unescape(name)
+    return re.sub(r"[^0-9a-z]", "", name.lower())
 
 
 def merged_columns(journals):
@@ -320,8 +333,17 @@ def build(predictions_dir, training_path):
     if Path(training_path).exists():
         with open(training_path) as f:
             training = json.load(f)
+        # Labels spelt differently from a model journal take its spelling,
+        # so the paper page links them and finds their predicted rank.
+        spelling = {}
+        for j in journals:
+            spelling.setdefault(journal_key(j["name"]), j["name"])
+
+        def as_modelled(name):
+            return spelling.get(journal_key(name), name)
+
         true_journal = {
-            p["preprint_doi"]: p["journal"] for p in training
+            p["preprint_doi"]: as_modelled(p["journal"]) for p in training
             if p.get("preprint_doi") and p.get("journal")
         }
         existing = {p["doi"] for p in papers}
@@ -335,7 +357,7 @@ def build(predictions_dir, training_path):
                     "category": p.get("category", ""),
                     "date": p.get("date", ""),
                     "authors": format_authors(p.get("authors")),
-                    "journal": p.get("journal", ""),
+                    "journal": as_modelled(p.get("journal", "")),
                     "source": p.get("source", "medrxiv"),
                 })
         del training
