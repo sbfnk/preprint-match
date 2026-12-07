@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from extract_labeled_data import fetch_preprints
-from serving_data import doi_fingerprint
+from serving_data import doi_fingerprint, journal_key
 
 
 def _authors_to_str(authors):
@@ -190,7 +190,7 @@ _MIXED_PUBLISHERS = {
 
 
 def _extract_publishers(dataset_path):
-    """Map journal name → most common publisher from labelled data."""
+    """Map journal name key → most common publisher from labelled data."""
     from collections import Counter
     with open(dataset_path) as f:
         data = json.load(f)
@@ -198,9 +198,9 @@ def _extract_publishers(dataset_path):
     for p in data:
         j, pub = p.get("journal", ""), p.get("publisher", "")
         if j and pub:
-            journal_pubs.setdefault(j, []).append(pub)
-    return {j: Counter(pubs).most_common(1)[0][0]
-            for j, pubs in journal_pubs.items()}
+            journal_pubs.setdefault(journal_key(j), []).append(pub)
+    return {k: Counter(pubs).most_common(1)[0][0]
+            for k, pubs in journal_pubs.items()}
 
 
 def _classify_publisher(publisher):
@@ -760,7 +760,7 @@ def main():
     journal_publisher = _extract_publishers(args.dataset)
     journals = []
     for j in predictor.restricted_classes:
-        pub = journal_publisher.get(j, "")
+        pub = journal_publisher.get(journal_key(j), "")
         journals.append({
             "name": j,
             "training_papers": predictor.journal_counts.get(j, 0),
