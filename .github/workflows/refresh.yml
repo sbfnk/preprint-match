@@ -13,6 +13,10 @@ on:
 
 env:
   FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+  # The model, its adapter and the stored embeddings must come from the same
+  # version: embeddings from one encoder scored by another's classifier give
+  # wrong rankings without any error. Every release asset is named by it.
+  MODEL_VERSION: v6
 
 permissions:
   contents: write
@@ -40,16 +44,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="data-latest"
-          mkdir -p model-v6 predictions
+          STATE="predictions-state-$MODEL_VERSION"
+          mkdir -p "model-$MODEL_VERSION" predictions
 
           echo "Downloading model artifacts..."
-          gh release download "$TAG" -p "model-v6.tar.gz" -D /tmp
-          tar xzf /tmp/model-v6.tar.gz
+          gh release download "$TAG" -p "model-$MODEL_VERSION.tar.gz" -D /tmp
+          tar xzf "/tmp/model-$MODEL_VERSION.tar.gz"
 
           echo "Downloading adapter..."
-          gh release download "$TAG" -p "adapter-v6.tar.gz" -D /tmp || echo "No adapter found, using base model"
-          if [ -f /tmp/adapter-v6.tar.gz ]; then
-            tar xzf /tmp/adapter-v6.tar.gz
+          gh release download "$TAG" -p "adapter-$MODEL_VERSION.tar.gz" -D /tmp
+          tar xzf "/tmp/adapter-$MODEL_VERSION.tar.gz"
+          if [ ! -d "finetuned-specter2-$MODEL_VERSION/best_adapter" ]; then
+            echo "adapter-$MODEL_VERSION.tar.gz has no finetuned-specter2-$MODEL_VERSION/best_adapter" >&2
+            exit 1
           fi
 
           echo "Downloading labeled dataset..."
@@ -57,30 +64,20 @@ jobs:
           gunzip -c /tmp/labeled_dataset.json.gz > labeled_dataset.json
 
           echo "Downloading prediction state..."
-          if ! gh release download "$TAG" -p "predictions-state.tar.gz" -D /tmp 2>/dev/null; then
+          if ! gh release download "$TAG" -p "$STATE.tar.gz" -D /tmp 2>/dev/null; then
             echo "Canonical state missing — trying .next (from interrupted prior run)..."
-            gh release download "$TAG" -p "predictions-state.next.tar.gz" -D /tmp
-            mv /tmp/predictions-state.next.tar.gz /tmp/predictions-state.tar.gz
+            gh release download "$TAG" -p "$STATE.next.tar.gz" -D /tmp
+            mv "/tmp/$STATE.next.tar.gz" "/tmp/$STATE.tar.gz"
           fi
-          tar xzf /tmp/predictions-state.tar.gz
+          tar xzf "/tmp/$STATE.tar.gz"
 
           echo "Files downloaded:"
-          ls -lh model-v6/ predictions/ labeled_dataset.json
+          ls -lh "model-$MODEL_VERSION/" predictions/ labeled_dataset.json
 
       - name: Fetch new preprints and score
         run: |
-          ADAPTER=""
-          for d in finetuned-specter2-v6/best_adapter; do
-            if [ -d "$d" ]; then
-              ADAPTER="$d"
-              break
-            fi
-          done
-
-          ARGS="--model-dir model-v6 --dataset labeled_dataset.json --output-dir predictions"
-          if [ -n "$ADAPTER" ]; then
-            ARGS="$ARGS --adapter-path $ADAPTER"
-          fi
+          ARGS="--model-dir model-$MODEL_VERSION --adapter-path finetuned-specter2-$MODEL_VERSION/best_adapter"
+          ARGS="$ARGS --dataset labeled_dataset.json --output-dir predictions"
 
           # Full re-embed if requested, otherwise incremental
           if [ "${{ inputs.full_reembed }}" = "true" ]; then
@@ -97,9 +94,10 @@ jobs:
         run: |
           TAG="data-latest"
           REPO="${GITHUB_REPOSITORY}"
+          STATE="predictions-state-$MODEL_VERSION"
 
           echo "Packaging updated predictions..."
-          tar czf /tmp/predictions-state.next.tar.gz \
+          tar czf "/tmp/$STATE.next.tar.gz" \
             predictions/papers.json \
             predictions/embeddings.npz
 
@@ -107,20 +105,20 @@ jobs:
           # then rename .next → canonical. If any step is interrupted, the
           # download step on the next run falls back to .next.
           echo "Uploading new state as .next..."
-          gh release upload "$TAG" --clobber /tmp/predictions-state.next.tar.gz
+          gh release upload "$TAG" --clobber "/tmp/$STATE.next.tar.gz"
 
           echo "Deleting old canonical asset (if any)..."
           OLD_ID=$(gh api "/repos/$REPO/releases/tags/$TAG" \
-            --jq '.assets[] | select(.name=="predictions-state.tar.gz") | .id')
+            --jq ".assets[] | select(.name==\"$STATE.tar.gz\") | .id")
           if [ -n "$OLD_ID" ]; then
             gh api -X DELETE "/repos/$REPO/releases/assets/$OLD_ID"
           fi
 
           echo "Renaming .next → canonical..."
           NEW_ID=$(gh api "/repos/$REPO/releases/tags/$TAG" \
-            --jq '.assets[] | select(.name=="predictions-state.next.tar.gz") | .id')
+            --jq ".assets[] | select(.name==\"$STATE.next.tar.gz\") | .id")
           gh api -X PATCH "/repos/$REPO/releases/assets/$NEW_ID" \
-            -f name=predictions-state.tar.gz
+            -f name="$STATE.tar.gz"
 
       - name: Fetch community evaluation data
         run: python fetch_reviews.py --output predictions/community_reviews.json
