@@ -13,7 +13,9 @@ Usage:
   python3 precompute.py --all                     # All medRxiv preprints ever
 """
 
+import html
 import json
+import re
 import argparse
 import sqlite3
 import sys
@@ -189,8 +191,20 @@ _MIXED_PUBLISHERS = {
 }
 
 
+def _journal_key(name):
+    """Unescaped letters and digits of a journal name.
+
+    The model's class names are unescaped and spelt one way per journal
+    (prepare_v6_dataset.py), while the labelled data can carry the publisher
+    only on an escaped or differently punctuated spelling.
+    """
+    while html.unescape(name) != name:
+        name = html.unescape(name)
+    return re.sub(r"[^0-9a-z]", "", name.lower())
+
+
 def _extract_publishers(dataset_path):
-    """Map journal name → most common publisher from labelled data."""
+    """Map journal name key → most common publisher from labelled data."""
     from collections import Counter
     with open(dataset_path) as f:
         data = json.load(f)
@@ -198,9 +212,9 @@ def _extract_publishers(dataset_path):
     for p in data:
         j, pub = p.get("journal", ""), p.get("publisher", "")
         if j and pub:
-            journal_pubs.setdefault(j, []).append(pub)
-    return {j: Counter(pubs).most_common(1)[0][0]
-            for j, pubs in journal_pubs.items()}
+            journal_pubs.setdefault(_journal_key(j), []).append(pub)
+    return {k: Counter(pubs).most_common(1)[0][0]
+            for k, pubs in journal_pubs.items()}
 
 
 def _classify_publisher(publisher):
@@ -760,7 +774,7 @@ def main():
     journal_publisher = _extract_publishers(args.dataset)
     journals = []
     for j in predictor.restricted_classes:
-        pub = journal_publisher.get(j, "")
+        pub = journal_publisher.get(_journal_key(j), "")
         journals.append({
             "name": j,
             "training_papers": predictor.journal_counts.get(j, 0),
