@@ -1,5 +1,8 @@
 app = 'preprint-match'
 primary_region = 'lhr'
+# Swap turns a brief burst past 256MB (concurrent keyword feeds) into a
+# slowdown rather than an out-of-memory kill.
+swap_size_mb = 512
 
 [build]
 
@@ -26,10 +29,11 @@ primary_region = 'lhr'
 
 [[vm]]
   # The app reads paper records and the probability matrix from disk
-  # (serving_data.py), so its heap peaked at 183MB under crawler load and
-  # 263MB under concurrent common-word keyword feeds (measured 2026-12-02 in
-  # the real image at 512MB); the matrix pages it reads are file cache the
-  # kernel drops under memory pressure.
-  memory = '512mb'
+  # (serving_data.py) and precomputes search and rankings at build time, so
+  # its heap stayed under 190MB in every load test in the real Docker image;
+  # the matrix pages it reads are file cache the kernel drops
+  # under memory pressure. 256MB keeps the app within Fly's $5 Free-plan
+  # allowance.
+  memory = '256mb'
   cpu_kind = 'shared'
   cpus = 1
